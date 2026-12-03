@@ -93,11 +93,14 @@
 #   itemsPerPage is omitted, which on a busy instance means hundreds of
 #   thousands, so this file sends itemsPerPage=100 unless told otherwise.
 # - QUERY ARRAYS: Shlink only accepts PHP array keys (tags[]=x); a plain
-#   tags=x is a 400 on list_short_urls and a 500 on delete_tags. ToolMesh
-#   sends one value per query key, so the "tags[]" and "excludeTags[]"
-#   parameters take ONE tag each. For several tags call once per tag or
-#   filter the result; tagsMode/excludeTagsMode are not exposed for that
-#   reason.
+#   tags=x is a 400 on list_short_urls and a 500 on delete_tags. The
+#   "tags[]" and "excludeTags[]" parameters are therefore arrays, and
+#   ToolMesh sends one tags[]=x key per element. That needs a ToolMesh with
+#   the array_query feature, which the requires block below demands: older
+#   versions sent the whole array as ONE value (tags[]=[a b]) and filtered
+#   on a tag that does not exist. tagsMode/excludeTagsMode decide whether
+#   a short URL must carry any (default) or all of the listed tags
+#   (verified 5.1.8).
 # - REDIRECT RULES (Shlink 4.0+): an ordered list of {longUrl, conditions[]}
 #   per short URL. All conditions of a rule must match (AND). Rules are tried
 #   by priority, which is the order in which they were sent (1 first); without
@@ -125,11 +128,13 @@
 #   GeoLite updates, short-url:delete-expired).
 
 spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+requires:
+  features: [array_query]
 credits:
   - "Dunkel Cloud GmbH -- maintainer"
 source_name: "Shlink REST API"
 source_url: https://api-spec.shlink.io/
-date: "2026-10-23"
+date: "2026-12-03"
 
 # ─── Reusable fragments (underscore keys are ignored by ToolMesh) ────────────
 _shared:
@@ -187,7 +192,7 @@ _shared:
 backend:
   name: shlink
   type: rest
-  version: "1.0"
+  version: "1.1"
   # base_url is intentionally omitted: every Shlink instance is self-hosted.
   # Set the backends.yaml url field to the instance origin (without /rest).
   description: >
@@ -211,11 +216,10 @@ backend:
     missing: >
       The public redirect endpoint /{shortCode} and the tracking pixel
       /{shortCode}/track (visitor-facing, both create real visits), the
-      deprecated GET /short-urls/shorten (API key in the query string), and
-      multi-tag filters with tagsMode/excludeTagsMode (one tag per call).
+      deprecated GET /short-urls/shorten (API key in the query string).
       API key management, imports and GeoLite updates exist only in the
       Shlink CLI; QR codes were removed from Shlink in 5.0.
-    last_reviewed: "2026-10-23"
+    last_reviewed: "2026-12-03"
 
   setup:
     credential_steps:
@@ -294,8 +298,11 @@ backend:
         maxVisits}, domain (null = default domain), title, crawlable,
         forwardQuery, hasRedirectRules and visitsSummary {total, nonBots,
         bots}. Expired or exhausted links are included unless the exclude*
-        flags are set. Tag filters take ONE tag each (Shlink needs the PHP
-        array key "tags[]"; call again for another tag).
+        flags are set. Tag filters are arrays of tag names (lowercase slugs):
+        "tags[]" keeps short URLs carrying any of them, or all of them with
+        tagsMode "all"; "excludeTags[]" drops short URLs carrying any of
+        them, or only those carrying all of them with excludeTagsMode "all".
+        Example: {"tags[]": ["news", "2026"], tagsMode: "all"}.
       params:
         page: *p-page
         itemsPerPage:
@@ -308,13 +315,21 @@ backend:
           in: query
           description: "Substring searched in longUrl, shortCode and title."
         "tags[]":
+          type: array
+          in: query
+          description: "Only short URLs carrying these tags (an array of tag names, lowercase slugs): any of them, or all with tagsMode \"all\"."
+        tagsMode:
           type: string
           in: query
-          description: "Only short URLs carrying this ONE tag (a single string, not an array). Tags are lowercase slugs."
+          description: "\"any\" (default): a short URL needs one of the tags[]; \"all\": it needs every one. Ignored without tags[]."
         "excludeTags[]":
+          type: array
+          in: query
+          description: "Only short URLs WITHOUT these tags (an array of tag names): dropped if they carry any of them, or all with excludeTagsMode \"all\"."
+        excludeTagsMode:
           type: string
           in: query
-          description: "Only short URLs WITHOUT this ONE tag (a single string, not an array)."
+          description: "\"any\" (default): drop a short URL that carries one of the excludeTags[]; \"all\": drop it only if it carries every one. Ignored without excludeTags[]."
         orderBy:
           type: string
           in: query
@@ -624,15 +639,16 @@ backend:
       path: /rest/v3/tags
       access: dangerous
       description: >
-        Delete ONE tag (removes it from every short URL; the short URLs stay).
-        Returns nothing (204), also for unknown names. Call once per tag.
+        Delete tags (removes them from every short URL; the short URLs stay).
+        "tags[]" is an array of tag names, e.g. {"tags[]": ["old", "draft"]}.
+        Returns nothing (204), also for unknown names.
         Non-admin API keys get 403 forbidden-tag-operation.
       params:
         "tags[]":
-          type: string
+          type: array
           in: query
           required: true
-          description: "Name of the tag to delete (a single string, not an array)."
+          description: "Names of the tags to delete (an array)."
       pagination: none
 
     # ── Visits ────────────────────────────────────────────────────────────
@@ -1061,7 +1077,7 @@ backend:
     - name: "Most clicked links of a tag"
       description: "Rank all short URLs carrying one tag by human (non-bot) visits"
       code: |
-        const res = await api.list_short_urls({ "tags[]": "campaign-2026", orderBy: "nonBotVisits-DESC", itemsPerPage: 20 });
+        const res = await api.list_short_urls({ "tags[]": ["campaign-2026"], orderBy: "nonBotVisits-DESC", itemsPerPage: 20 });
         return res.data.map((u) => ({ shortUrl: u.shortUrl, longUrl: u.longUrl, visits: u.visitsSummary.nonBots }));
 
     - name: "Orphan visit triage"
