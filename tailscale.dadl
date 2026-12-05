@@ -1,59 +1,227 @@
-# tailscale.dadl -- Tailscale REST API
-# DADL backend for ToolMesh
+# tailscale.dadl -- Tailscale REST API v2 for ToolMesh
+# Tailscale is a WireGuard-based mesh VPN. This file covers the control-plane
+# API at https://api.tailscale.com/api/v2: devices, users, keys, DNS, the
+# tailnet policy file, Services, webhooks, logs and tailnet settings.
 #
 # Domain Notes for LLM consumers:
-# - Tailscale is a zero-config WireGuard mesh VPN (tailnet = your private network).
-# - A "tailnet" is a private network namespace. Use "-" as tailnet shorthand for
-#   the authenticated user's own tailnet in all API paths.
-# - "Device" = a node in the tailnet (laptop, server, phone, container).
-#   Devices have numeric IDs (nodeId) and Tailscale IPs (100.x.y.z / fd7a:...).
-# - "Auth key" = a pre-authentication key used to register devices without
-#   interactive login. Can be reusable, ephemeral, and/or preauthorized.
-#   Prefix: "tskey-auth-". Ephemeral keys auto-remove devices when they go offline.
-# - "API key" = token for API access. Prefix: "tskey-api-". Expires 1-90 days.
-# - ACL = Access Control List (policy file). Supports JSON and HuJSON format.
-#   Use If-Match/ETag for optimistic concurrency on ACL updates.
-# - Tags are ACL-managed labels (e.g. "tag:server") that replace user ownership
-#   on devices. Tag owners are defined in the ACL policy.
-# - Subnet routes: devices can advertise routes (e.g. "10.0.0.0/24") to make
-#   non-Tailscale networks reachable. Routes must be explicitly enabled via API.
-# - MagicDNS: automatic DNS for tailnet devices (device-name.tailnet-name.ts.net).
-# - Split DNS: forward specific domains to custom nameservers.
-# - Device posture: custom key-value attributes for device health checks.
-# - Webhook events: nodeCreated, nodeDeleted, nodeApproved, nodeNeedsApproval,
-#   nodeKeyExpiringInOneDay, subnetIPForwardingNotEnabled, exitNodeIPForwardingNotEnabled,
-#   userCreated, userDeleted, userApproved, userSuspended, userRestored, userRoleUpdated.
-# - All timestamps are ISO 8601 (RFC 3339).
-# - No cursor/offset pagination -- list endpoints return all results.
-# - The API has no publicly documented rate limits or rate-limit headers.
+# - TAILNET: every /tailnet/{tailnet}/... path takes the tailnet ID or "-",
+#   which means "the tailnet of the API token". "-" is the right value for
+#   almost every call: an API access token or OAuth token belongs to exactly
+#   one tailnet. tailnet defaults to "-", so a call may leave it out.
+# - DEVICE IDS: {deviceID} accepts the device's nodeId (preferred, e.g.
+#   "n1a2b3c4CNTRL") or its legacy numeric id. list_devices returns both.
+#   Devices have Tailscale IPs from 100.64.0.0/10 and fd7a:115c:a1e0::/48 and a
+#   MagicDNS name <machine>.<tailnet-dns-name>.ts.net.
+# - USERS live under /users/{userID} (plural). The singular /user/... paths of
+#   older API docs answer "404 page not found" (verified against a live
+#   tailnet, 2026-11).
+# - TWO KINDS OF 404: a wrong path answers the plain-text router error
+#   "404 page not found"; a right path with an unknown ID answers a JSON
+#   {"message": "..."}. That tells a routing bug from a missing object.
+# - KEYS: auth keys (tskey-auth-..., register devices), API access tokens
+#   (tskey-api-..., 1 to 90 days, carry the creating user's role), OAuth
+#   clients and federated identities ("trust credentials", scoped). list_keys
+#   with a user-owned token shows only that user's keys unless all=true. The
+#   secret is returned once, by create_auth_key; later reads never contain it.
+# - HEALTH: the check reads /tailnet/-/dns/preferences, which needs a valid
+#   token, so a revoked or expired token fails it (401). The token's own
+#   expiry cannot be read automatically: the API has no endpoint for the
+#   calling key (keys/self, keys/- and similar answer 404, verified 2026-11)
+#   and list_keys does not mark which key made the call. The operator records
+#   the expiry as health_check.auth_expires_at in backends.yaml instead.
+# - POLICY FILE (ACL): HuJSON (JSON with comments and trailing commas).
+#   get_acl returns the HuJSON text by default and a JSON object with
+#   Accept: application/json (comments dropped). set_acl, validate_acl and
+#   preview_acl take the policy as JSON, one parameter per top-level section
+#   (acls, grants, groups, hosts, tagOwners, autoApprovers, ssh, sshTests,
+#   tests, nodeAttrs, postures, defaultSrcPosture, ipsets, derpMap,
+#   disableIPv4, OneCGNATRoute, randomizeClientPort). set_acl REPLACES the
+#   whole file, so omitted sections are deleted, and the stored file loses
+#   every comment. set_acl_hujson uploads a HuJSON file unchanged (comments
+#   kept) from a URL or a tm-blob:// handle. A policy whose tests fail is
+#   rejected with 400 and nothing changes. A policy with a top-level key not
+#   listed above cannot be sent through the JSON tools (unknown parameter).
+# - CONCURRENCY: set_acl accepts If-Match. Tailscale answers 412 when the
+#   value does not match the current ETag. ToolMesh does not surface the ETag
+#   response header of get_acl, so the practical values are an ETag obtained
+#   elsewhere or "\"ts-default\"" (write only while the policy is still the
+#   untouched default). Re-read the policy right before writing instead.
+# - VALIDATE vs TEST: POST /acl/validate checks a candidate policy (object
+#   body) or runs a JSON array of tests against the current policy. Only the
+#   object form is exposed here, because ToolMesh builds JSON bodies from named
+#   parameters and cannot send a bare array. There is no /acl/test endpoint.
+# - DNS: get/set nameservers, search paths and preferences (MagicDNS) are
+#   separate endpoints; get_dns_configuration/set_dns_configuration cover all
+#   of it in one object {nameservers, splitDNS, searchPaths, preferences}.
+#   The split-dns write endpoints take a map keyed by domain name, which
+#   cannot be declared as parameters; patch_dns_split edits split DNS through
+#   the configuration endpoint instead. Removing every global nameserver
+#   switches MagicDNS off.
+# - SERVICES (Tailscale Services, "svc:<name>"): a virtual IP plus ports that
+#   one or more devices host. update_service is a PUT that creates or updates;
+#   hosting devices advertise the Service themselves and need approval.
+# - ARRAY BODIES: create device invites, create user invites and the
+#   test-array mode of validate need a JSON array as the whole body. ToolMesh
+#   cannot build that, so those calls are not exposed.
+# - QUERY ARRAYS: ToolMesh sends one value per query key, so the audit log
+#   filters (actor, target, event) and the device filter tags take ONE value.
+# - PLAN LIMITS: network flow logs, log streaming and writing custom posture
+#   attributes answer 403 "feature not available on current billing plan" on
+#   plans without them (verified 2026-11 and 2026-12). Configuration audit
+#   logs and reading posture attributes are available on all plans.
+# - PAGINATION: none, except list_organization_tailnets (cursor). List
+#   endpoints return everything in one response.
+# - ERRORS: JSON {"message": "..."}; 429 is retried with backoff. Tailscale
+#   documents no fixed rate limits.
+# - TIMESTAMPS: RFC 3339.
 
-spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 
 credits:
   - "Dunkel Cloud GmbH -- maintainer"
 
 source_name: "Tailscale REST API"
 source_url: "https://tailscale.com/api"
-date: "2026-04-06"
+date: "2026-12-05"
+
+# ─── Reusable fragments (underscore keys are ignored by ToolMesh) ────────────
+_shared:
+  tailnet_param: &p-tailnet
+    type: string
+    in: path
+    required: true
+    default: "-"
+    description: "Tailnet ID, or \"-\" (the default) for the tailnet of the API token (almost always right)."
+
+  device_param: &p-device
+    type: string
+    in: path
+    required: true
+    description: "Device nodeId (preferred) or legacy numeric device id, both from list_devices."
+
+  user_param: &p-user
+    type: string
+    in: path
+    required: true
+    description: "User ID from list_users."
+
+  log_type_param: &p-log-type
+    type: string
+    in: path
+    required: true
+    description: "Log type: \"configuration\" (configuration audit logs) or \"network\" (network flow logs)."
+
+  contact_type_param: &p-contact-type
+    type: string
+    in: path
+    required: true
+    description: "Contact type: \"account\", \"support\" or \"security\"."
+
+  service_param: &p-service
+    type: string
+    in: path
+    required: true
+    description: "Service name including the prefix, e.g. \"svc:web\"."
+
+  accept_param: &p-accept
+    type: string
+    in: header
+    description: "Response format of the policy: \"application/json\" for a JSON object (comments dropped) or \"application/hujson\" for the HuJSON text. Without it the API returns HuJSON."
+
+  if_match_param: &p-if-match
+    type: string
+    in: header
+    description: "Optional ETag of the policy the change is based on; Tailscale answers 412 if the policy changed since. \"\\\"ts-default\\\"\" (quotes included) writes only while the policy is still the default one."
+
+# Top-level sections of the tailnet policy file, shared by set_acl,
+# validate_acl and preview_acl. Each becomes one key of the JSON body.
+_policy:
+  acls: &s-acls
+    type: array
+    in: body
+    description: "Legacy network rules: [{action: \"accept\", src: [...], dst: [\"host:port\"], proto?}]."
+  grants: &s-grants
+    type: array
+    in: body
+    description: "Grants (preferred over acls): [{src: [...], dst: [...], ip?: [\"tcp:443\"], app?: {...}, srcPosture?: [...], via?: [...]}]."
+  groups: &s-groups
+    type: object
+    in: body
+    description: "{\"group:name\": [\"alice@example.com\", ...]}."
+  hosts: &s-hosts
+    type: object
+    in: body
+    description: "Named aliases: {\"name\": \"100.x.y.z\" or \"192.0.2.0/24\"}."
+  tagOwners: &s-tag-owners
+    type: object
+    in: body
+    description: "{\"tag:name\": [owners]}; a tag must be listed here before devices can carry it."
+  autoApprovers: &s-auto-approvers
+    type: object
+    in: body
+    description: "{routes: {\"cidr\": [approvers]}, exitNode: [approvers], services: {\"svc:name\": [approvers]}}."
+  ssh: &s-ssh
+    type: array
+    in: body
+    description: "Tailscale SSH rules: [{action: \"accept\"|\"check\", src: [...], dst: [...], users: [...]}]."
+  sshTests: &s-ssh-tests
+    type: array
+    in: body
+    description: "SSH assertions: [{src, dst: [...], accept?: [users], check?: [users], deny?: [users]}]."
+  tests: &s-tests
+    type: array
+    in: body
+    description: "Access assertions: [{src, proto?, accept?: [\"host:port\"], deny?: [\"host:port\"]}]; a failing test blocks the write."
+  nodeAttrs: &s-node-attrs
+    type: array
+    in: body
+    description: "[{target: [...], attr: [...]}] or [{target: [...], app: {...}}]."
+  postures: &s-postures
+    type: object
+    in: body
+    description: "{\"posture:name\": [\"node:os == 'macos'\", ...]}."
+  defaultSrcPosture: &s-default-src-posture
+    type: array
+    in: body
+    description: "Postures applied to every rule without its own srcPosture, e.g. [\"posture:baseline\"]."
+  ipsets: &s-ipsets
+    type: object
+    in: body
+    description: "{\"ipset:name\": [\"192.0.2.0/24\", \"host:name\", ...]}."
+  derpMap: &s-derp-map
+    type: object
+    in: body
+    description: "Custom DERP regions: {OmitDefaultRegions?: bool, Regions: {...}}."
+  disableIPv4: &s-disable-ipv4
+    type: boolean
+    in: body
+    description: "Legacy; prefer the disable-ipv4 node attribute."
+  OneCGNATRoute: &s-one-cgnat-route
+    type: string
+    in: body
+    description: "Client route style: \"\", \"mac-always\" or \"mac-never\"."
+  randomizeClientPort: &s-randomize-client-port
+    type: boolean
+    in: body
+    description: "Workaround for firewalls that break the default WireGuard port."
 
 backend:
   name: tailscale
   type: rest
-  version: "1.0"
+  version: "2.0"
   base_url: https://api.tailscale.com/api/v2
-  description: "Tailscale API -- devices, users, auth keys, DNS, ACL/policy, webhooks, contacts, posture integrations, log streaming, and tailnet settings"
+  description: "Tailscale API v2 -- devices (routes, tags, posture attributes, share invites), users and user invites, keys, DNS (nameservers, split DNS, search paths, MagicDNS), the policy file (ACLs and grants: read, validate, preview, write), Services, webhooks, configuration audit logs, log streaming, posture integrations, OAuth apps, and tailnet settings"
 
   auth:
     type: bearer
     credential: tailscale_api_token
 
+  health:
+    method: GET
+    path: /tailnet/-/dns/preferences
+    expect_path: $.magicDNS
+
   defaults:
-    headers:
-      Content-Type: application/json
-    pagination:
-      strategy: offset
-      behavior: expose
-      max_pages: 1
     errors:
       format: json
       message_path: "$.message"
@@ -62,72 +230,32 @@ backend:
         max_retries: 3
         backoff: exponential
         initial_delay: 2s
-      terminal: [400, 401, 403, 404, 409]
-    response:
-      max_items: 500
+      terminal: [400, 401, 403, 404, 409, 412]
 
   coverage:
-    endpoints: 58
-    total_endpoints: 70
-    percentage: 83
-    focus: "devices, device routes, device posture, users, auth keys, DNS (nameservers, search paths, preferences, split DNS), ACL/policy, webhooks, contacts, tailnet settings, posture integrations, log streaming"
-    missing: "OAuth token endpoint, device invites, user invites, services (beta)"
-    last_reviewed: "2026-04-06"
+    endpoints: 81
+    total_endpoints: 93
+    percentage: 87
+    focus: "Tailscale API v2: devices (routes, tags, key expiry, posture attributes, share invites), ACL policy file (grants, ACLs, tests, validation, rule preview), DNS (nameservers, split DNS, search paths, MagicDNS), users (roles, approval, invites), Services (VIP services, host approval), auth keys, webhooks, configuration audit logs, log streaming, tailnet settings."
+    missing: "Calls whose body is a bare JSON array (create device invites, create user invites, running a test array through acl/validate), the split-dns PUT/PATCH endpoints (domain-keyed map body; patch_dns_split uses the DNS configuration endpoint instead), updating OAuth clients and federated identities (PUT keys), creating, updating and deleting OAuth apps, the AWS external ID endpoints for S3 log streaming, creating and deleting tailnets."
+    last_reviewed: "2026-12-05"
 
   setup:
     credential_steps:
-      - "Log in to the Tailscale admin console at https://login.tailscale.com/admin"
-      - "Navigate to Settings -> Keys"
-      - "Click 'Generate API key'"
-      - "Set expiry (1-90 days) and copy the key immediately -- it is shown only once"
-      - "Key prefix is tskey-api-. Requires Owner, Admin, IT admin, or Network admin role."
-      - "Alternative: create an OAuth client under Settings -> OAuth for long-lived automated access"
+      - "Log in to the Tailscale admin console at https://login.tailscale.com/admin with an Owner, Admin, IT admin or Network admin account"
+      - "Open Settings -> Keys and choose 'Generate access token'"
+      - "Set the expiry (1 to 90 days), add a description and copy the token right away -- it is shown only once"
+      - "The token starts with tskey-api- and carries the permissions of your role in the tailnet"
+      - "Put it into the ToolMesh .env as CREDENTIAL_TAILSCALE_API_TOKEN and restart ToolMesh"
     env_var: CREDENTIAL_TAILSCALE_API_TOKEN
     backends_yaml: |
       - name: tailscale
         transport: rest
         dadl: tailscale.dadl
     required_scopes:
-      - "all (for full read/write access)"
-    optional_scopes:
-      - "all:read (read-only access)"
-      - "devices:core (manage devices)"
-      - "devices:routes (manage subnet routes)"
-      - "dns (manage DNS settings)"
-      - "policy_file (manage ACL/policy)"
-      - "users (manage users)"
-      - "auth_keys (manage auth keys)"
-      - "webhooks (manage webhooks)"
-      - "log_streaming (manage log streaming)"
-      - "feature_settings (manage posture integrations)"
-      - "account_settings (manage contacts)"
+      - "all (implied by an API access token; read-only use works with all:read)"
     docs_url: "https://tailscale.com/kb/1101/api"
-    notes: "API keys expire after 1-90 days and cannot be renewed -- create a new one before expiry. For automation, prefer OAuth clients which support token refresh. Use '-' as the tailnet parameter to target your own tailnet."
-
-  hints:
-    list_devices:
-      fields_param: "Use fields=all for full details, or fields=default for a smaller response. Omit for default."
-      no_pagination: "Returns all devices in a single response. Response is pre-transformed to essential fields (id, name, hostname, os, tags, authorized, lastSeen, connectedToControl). Use get_device for full details on a specific device."
-      large_tailnets: "For tailnets with 200+ devices, filter results client-side by tag, os, or connectedToControl status."
-    authorize_device:
-      note: "Set authorized=true to approve a device waiting for admin approval. Set authorized=false to deauthorize."
-    set_device_tags:
-      acl_requirement: "Tags must be defined in the ACL policy under tagOwners before they can be applied."
-    set_device_routes:
-      routes_format: "Pass the full list of routes to enable. Omitted routes will be disabled. Only previously advertised routes can be enabled."
-    create_auth_key:
-      ephemeral: "Ephemeral keys create devices that are automatically removed when they disconnect."
-      preauthorized: "Preauthorized keys skip the admin approval step for new devices."
-      tags_required: "If the tailnet requires device approval, auth keys must include tags."
-    get_acl:
-      format: "Set Accept header to application/hujson for HuJSON format, or application/json for JSON."
-      etag: "Response includes ETag header. Use If-Match on updates for optimistic concurrency."
-    set_acl:
-      concurrency: "Always use If-Match with the ETag from get_acl to prevent overwriting concurrent changes."
-    set_dns_nameservers:
-      format: "Pass the full list of nameservers. This replaces the existing list."
-    set_dns_split:
-      replace_vs_merge: "PUT replaces the entire split DNS config. PATCH merges with existing config."
+    notes: "API access tokens expire after 1 to 90 days and cannot be renewed; create a new one before the old one expires. The health check reads /tailnet/-/dns/preferences and fails as soon as the token is revoked or expired. It cannot see the expiry date in advance, because the Tailscale API does not say which key made a call. Record the date yourself: copy the token's expires value from the admin console (Settings -> Keys) or from list_keys (keyType api), then set it in backends.yaml as health_check.auth_expires_at, e.g. auth_expires_at: 2027-01-31T12:00:00Z, and ToolMesh warns 7 days before (health_check.warn_before changes the lead time). Update the date whenever you rotate the token. OAuth client credentials do not work as a static token here (their access tokens live one hour). Use '-' as the tailnet parameter to target the token's own tailnet."
 
   tools:
 
@@ -139,149 +267,269 @@ backend:
       method: GET
       path: /tailnet/{tailnet}/devices
       access: read
-      description: "List all devices in the tailnet"
+      description: >
+        List the devices of the tailnet (tailnet: "-" for the token's tailnet).
+        Returns an array of {id, nodeId, name, hostname, user, os,
+        clientVersion, updateAvailable, addresses, tags, authorized,
+        connectedToControl, lastSeen, created, expires, keyExpiryDisabled,
+        isEphemeral, isExternal}; with fields "all" also advertisedRoutes and
+        enabledRoutes. Fields the API leaves out are omitted. Optional exact
+        filters, combined with AND: tags (one tag the device must carry),
+        hostname, os, user, isEphemeral, authorized, updateAvailable,
+        keyExpiryDisabled. Use get_device with fields "all" for everything
+        about one device.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        fields: { type: string, in: query, description: "'all' for full details or 'default' for basic info" }
+        tailnet: *p-tailnet
+        fields: { type: string, in: query, description: "\"all\" adds routes, client connectivity and posture identity; \"default\" (the API default) omits them." }
+        tags: { type: string, in: query, description: "Only devices that carry this tag, e.g. \"tag:server\"." }
+        hostname: { type: string, in: query, description: "Exact machine hostname." }
+        os: { type: string, in: query, description: "Exact OS name as reported, e.g. \"linux\", \"windows\", \"macOS\", \"iOS\", \"android\"." }
+        user: { type: string, in: query, description: "Exact login name of the device owner." }
+        isEphemeral: { type: boolean, in: query, description: "Filter by ephemeral flag." }
+        authorized: { type: boolean, in: query, description: "false lists devices waiting for approval." }
+        updateAvailable: { type: boolean, in: query, description: "true lists devices with an outdated client." }
+        keyExpiryDisabled: { type: boolean, in: query, description: "true lists devices whose node key never expires." }
       response:
         result_path: "$.devices"
         transform: |
-          . | map({id, nodeId, name, hostname, os, addresses, tags, authorized, lastSeen, connectedToControl, clientVersion, updateAvailable, keyExpiryDisabled})
-        max_items: 500
+          map({id, nodeId, name, hostname, user, os, clientVersion, updateAvailable, addresses, tags, authorized, connectedToControl, lastSeen, created, expires, keyExpiryDisabled, isEphemeral, isExternal, advertisedRoutes, enabledRoutes} | with_entries(select(.value != null)))
 
     get_device:
       method: GET
       path: /device/{deviceID}
       access: read
-      description: "Get details of a specific device"
+      description: >
+        Get one device by nodeId or numeric id: addresses, user, name,
+        hostname, OS, client version, tags, authorization, key expiry,
+        lastSeen, tailnet lock state. fields "all" adds advertisedRoutes,
+        enabledRoutes, clientConnectivity (endpoints, DERP latency) and
+        postureIdentity.
       params:
-        deviceID: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
+        fields: { type: string, in: query, description: "\"all\" or \"default\"." }
 
     delete_device:
       method: DELETE
       path: /device/{deviceID}
       access: dangerous
-      description: "Remove a device from the tailnet"
+      description: >
+        Remove a device from the tailnet. It must re-authenticate to join
+        again. Devices shared in from other tailnets cannot be deleted here.
       params:
-        deviceID: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
 
     authorize_device:
       method: POST
       path: /device/{deviceID}/authorized
       access: write
-      description: "Authorize or deauthorize a device"
+      description: >
+        Approve (authorized true) or revoke (false) a device in a tailnet with
+        device approval. list_devices with authorized false finds devices
+        waiting for approval.
       params:
-        deviceID: { type: string, in: path, required: true }
-        authorized: { type: boolean, in: body, required: true }
-      pagination: none
+        deviceID: *p-device
+        authorized: { type: boolean, in: body, required: true, description: "true approves, false deauthorizes." }
 
     expire_device_key:
       method: POST
       path: /device/{deviceID}/expire
       access: write
-      description: "Expire a device's node key, forcing it to re-authenticate"
+      description: >
+        Expire the device's node key now. The device loses tailnet access until
+        its user re-authenticates.
       params:
-        deviceID: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
 
     set_device_key:
       method: POST
       path: /device/{deviceID}/key
       access: write
-      description: "Set device key properties (e.g. disable key expiry)"
+      description: >
+        Disable (keyExpiryDisabled true) or re-enable (false) node key expiry
+        for a device. Re-enabling keeps the original expiry time, so a key that
+        is already past it expires at once.
       params:
-        deviceID: { type: string, in: path, required: true }
-        keyExpiryDisabled: { type: boolean, in: body }
-      pagination: none
+        deviceID: *p-device
+        keyExpiryDisabled: { type: boolean, in: body, required: true, description: "true disables key expiry." }
 
     set_device_name:
       method: POST
       path: /device/{deviceID}/name
       access: write
-      description: "Set custom display name for a device"
+      description: >
+        Rename a device (its MagicDNS machine name). Pass the bare name or the
+        full name.<tailnet>.ts.net. MagicDNS URLs with the old name stop
+        working immediately.
       params:
-        deviceID: { type: string, in: path, required: true }
-        name: { type: string, in: body, required: true }
-      pagination: none
+        deviceID: *p-device
+        name: { type: string, in: body, required: true, description: "New machine name." }
 
     set_device_tags:
       method: POST
       path: /device/{deviceID}/tags
       access: write
-      description: "Set ACL tags on a device (replaces existing tags)"
+      description: >
+        Replace the device's tags, e.g. ["tag:server", "tag:prod"]. Every tag
+        must exist under tagOwners in the policy file. A tagged device is owned
+        by its tags instead of a user; an empty list is rejected for devices
+        that were registered with tags only.
       params:
-        deviceID: { type: string, in: path, required: true }
-        tags: { type: array, in: body, required: true, description: "Array of tag strings, e.g. ['tag:server', 'tag:prod']" }
-      pagination: none
+        deviceID: *p-device
+        tags: { type: array, in: body, required: true, description: "Complete new tag list." }
 
     set_device_ip:
       method: POST
       path: /device/{deviceID}/ip
       access: write
-      description: "Set the Tailscale IPv4 address of a device"
+      description: >
+        Set the device's Tailscale IPv4 address (inside 100.64.0.0/10 or the
+        tailnet's IP pool). Breaks existing connections to the device.
       params:
-        deviceID: { type: string, in: path, required: true }
-        ipv4: { type: string, in: body, required: true }
-      pagination: none
+        deviceID: *p-device
+        ipv4: { type: string, in: body, required: true, description: "New IPv4 address." }
 
     # ============================================================
-    # Device Routes
+    # Device routes
     # ============================================================
 
     get_device_routes:
       method: GET
       path: /device/{deviceID}/routes
       access: read
-      description: "Get advertised and enabled subnet routes for a device"
+      description: >
+        Get {advertisedRoutes, enabledRoutes} of a subnet router or exit node.
+        A route works only when it is both advertised by the device and
+        enabled; 0.0.0.0/0 and ::/0 mean exit node.
       params:
-        deviceID: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
 
     set_device_routes:
       method: POST
       path: /device/{deviceID}/routes
       access: write
-      description: "Set which subnet routes are enabled for a device"
+      description: >
+        Set the enabled routes of a device, replacing the list: pass every
+        route that should stay enabled, e.g. ["10.0.0.0/24"]; omitted routes
+        are disabled. Advertising happens on the device, not here. Returns
+        {advertisedRoutes, enabledRoutes}.
       params:
-        deviceID: { type: string, in: path, required: true }
-        routes: { type: array, in: body, required: true, description: "Array of CIDR routes to enable, e.g. ['10.0.0.0/24']" }
-      pagination: none
+        deviceID: *p-device
+        routes: { type: array, in: body, required: true, description: "Complete list of CIDR routes to enable." }
 
     # ============================================================
-    # Device Posture Attributes
+    # Device posture attributes
     # ============================================================
 
     get_device_posture_attributes:
       method: GET
       path: /device/{deviceID}/attributes
       access: read
-      description: "Get custom posture attributes for a device"
+      description: >
+        Get the posture attributes of a device: {attributes: {"node:os": ...,
+        "node:tsVersion": ..., "custom:...": ...}, expiries: {...}}. Built-in
+        attributes use the node: prefix; integrations add their own prefixes.
       params:
-        deviceID: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
 
     set_device_posture_attribute:
       method: POST
       path: /device/{deviceID}/attributes/{attributeKey}
       access: write
-      description: "Set a custom posture attribute on a device"
+      description: >
+        Create or update one custom posture attribute on a device. The key must
+        start with "custom:" (letters, digits, underscore, max 128 characters).
+        value is a string (max 50 characters), a number or a boolean. Optional
+        expiry (RFC 3339) removes the attribute automatically; comment goes to
+        the audit log. Returns the device's attributes.
       params:
-        deviceID: { type: string, in: path, required: true }
-        attributeKey: { type: string, in: path, required: true, description: "Attribute key, must start with 'custom:'" }
-        value: { type: string, in: body, required: true }
-      pagination: none
+        deviceID: *p-device
+        attributeKey: { type: string, in: path, required: true, description: "Attribute key, e.g. \"custom:compliant\"." }
+        value: { type: string, in: body, required: true, description: "String, number or boolean." }
+        expiry: { type: string, in: body, description: "RFC 3339 time after which Tailscale removes the attribute." }
+        comment: { type: string, in: body, description: "Reason, recorded in the audit log." }
 
     delete_device_posture_attribute:
       method: DELETE
       path: /device/{deviceID}/attributes/{attributeKey}
       access: write
-      description: "Delete a custom posture attribute from a device"
+      description: "Delete one custom posture attribute (key starts with custom:) from a device."
       params:
-        deviceID: { type: string, in: path, required: true }
-        attributeKey: { type: string, in: path, required: true }
-      pagination: none
+        deviceID: *p-device
+        attributeKey: { type: string, in: path, required: true, description: "Attribute key, e.g. \"custom:compliant\"." }
+
+    batch_update_device_posture_attributes:
+      method: PATCH
+      path: /tailnet/{tailnet}/device-attributes
+      access: write
+      description: >
+        Set or delete custom posture attributes on many devices at once
+        (tailnet: "-"). nodes maps a device nodeId to its attribute changes
+        with JSON merge-patch semantics. Each attribute takes an object
+        {value, expiry?} (value: string, number or boolean; expiry: RFC 3339)
+        or null to delete it: {"n1a2b3c4CNTRL": {"custom:tier": {"value":
+        "gold"}, "custom:old": null}} sets one and deletes the other. A bare
+        value instead of the object is refused with 400 "invalid JSON in
+        request body". Keys must start with "custom:"; comment goes to the
+        audit log.
+      params:
+        tailnet: *p-tailnet
+        nodes: { type: object, in: body, required: true, description: "{nodeId: {\"custom:key\": {value, expiry?} or null}}." }
+        comment: { type: string, in: body, description: "Reason, recorded in the audit log." }
+
+    # ============================================================
+    # Device share invites
+    # ============================================================
+
+    list_device_invites:
+      method: GET
+      path: /device/{deviceID}/device-invites
+      access: read
+      description: >
+        List the share invites of a device: [{id, created, email, multiUse,
+        allowExitNode, inviteUrl, accepted, acceptedBy}]. Anyone holding an
+        inviteUrl can accept it, so delete stale invites. Creating invites is
+        not exposed (the API needs an array body).
+      params:
+        deviceID: *p-device
+
+    get_device_invite:
+      method: GET
+      path: /device-invites/{deviceInviteID}
+      access: read
+      description: "Get one device share invite by id (from list_device_invites)."
+      params:
+        deviceInviteID: { type: string, in: path, required: true, description: "Device invite id." }
+
+    delete_device_invite:
+      method: DELETE
+      path: /device-invites/{deviceInviteID}
+      access: write
+      description: "Revoke a device share invite; its inviteUrl stops working. Already accepted shares are not removed by this."
+      params:
+        deviceInviteID: { type: string, in: path, required: true, description: "Device invite id." }
+
+    resend_device_invite:
+      method: POST
+      path: /device-invites/{deviceInviteID}/resend
+      access: write
+      description: >
+        Send a device share invite email again. Works only for invites created
+        with an email address; at most one resend per minute; not possible
+        with tokens from OAuth clients.
+      params:
+        deviceInviteID: { type: string, in: path, required: true, description: "Device invite id." }
+
+    accept_device_invite:
+      method: POST
+      path: /device-invites/-/accept
+      access: write
+      description: >
+        Accept a device share invite into the token owner's tailnet. invite is
+        the invite URL (https://login.tailscale.com/admin/invite/<code>) or
+        just the code. Needs a user-owned token, not an OAuth client. Returns
+        {device, sharer, acceptedBy}.
+      params:
+        invite: { type: string, in: body, required: true, description: "Invite URL or code." }
 
     # ============================================================
     # Users
@@ -291,116 +539,172 @@ backend:
       method: GET
       path: /tailnet/{tailnet}/users
       access: read
-      description: "List users in the tailnet"
+      description: >
+        List the users of the tailnet (tailnet: "-"): [{id, displayName,
+        loginName, role, status, type, deviceCount, lastSeen,
+        currentlyConnected}]. Filters: type "member", "shared" or "all";
+        role "owner", "admin", "it-admin", "network-admin", "billing-admin",
+        "auditor", "member" or "all". status is active, idle, suspended,
+        needs-approval or over-billing-limit.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        type: { type: string, in: query, description: "Filter by user type: 'member' or 'shared'" }
-        role: { type: string, in: query, description: "Filter by role: 'owner', 'admin', 'it-admin', 'network-admin', 'member'" }
+        tailnet: *p-tailnet
+        type: { type: string, in: query, description: "member, shared or all." }
+        role: { type: string, in: query, description: "owner, admin, it-admin, network-admin, billing-admin, auditor, member or all." }
       response:
         result_path: "$.users"
         transform: |
-          . | map({id, displayName, loginName, role, status, type, deviceCount, lastSeen, currentlyConnected})
-        max_items: 500
+          map({id, displayName, loginName, role, status, type, deviceCount, lastSeen, currentlyConnected, created} | with_entries(select(.value != null)))
 
     get_user:
       method: GET
-      path: /user/{userID}
+      path: /users/{userID}
       access: read
-      description: "Get details of a specific user"
+      description: "Get one user by id: displayName, loginName, profilePicUrl, created, type, role, status, deviceCount, lastSeen, currentlyConnected."
       params:
-        userID: { type: string, in: path, required: true }
-      pagination: none
+        userID: *p-user
 
     approve_user:
       method: POST
-      path: /user/{userID}/approve
+      path: /users/{userID}/approve
       access: admin
-      description: "Approve a pending user"
+      description: "Approve a user waiting for approval (status needs-approval). A no-op when user approval is off or the user is already approved. A user token cannot approve its own user."
       params:
-        userID: { type: string, in: path, required: true }
-      pagination: none
+        userID: *p-user
 
     suspend_user:
       method: POST
-      path: /user/{userID}/suspend
+      path: /users/{userID}/suspend
       access: admin
-      description: "Suspend a user (disables their access to the tailnet)"
+      description: "Suspend a user: their devices lose tailnet access until restore_user. A user token cannot suspend its own user."
       params:
-        userID: { type: string, in: path, required: true }
-      pagination: none
+        userID: *p-user
 
     restore_user:
       method: POST
-      path: /user/{userID}/restore
+      path: /users/{userID}/restore
       access: admin
-      description: "Restore a previously suspended user"
+      description: "Restore a suspended user's access."
       params:
-        userID: { type: string, in: path, required: true }
-      pagination: none
+        userID: *p-user
 
     delete_user:
       method: POST
-      path: /user/{userID}/delete
+      path: /users/{userID}/delete
       access: dangerous
-      description: "Delete a user from the tailnet"
+      description: "Delete a user and remove them from the tailnet (POST, not DELETE). A user token cannot delete its own user."
       params:
-        userID: { type: string, in: path, required: true }
-      pagination: none
+        userID: *p-user
 
     set_user_role:
       method: POST
-      path: /user/{userID}/role
+      path: /users/{userID}/role
       access: admin
-      description: "Update a user's role in the tailnet"
+      description: >
+        Change a user's role: "owner", "admin", "it-admin", "network-admin",
+        "billing-admin", "auditor" or "member". A user token cannot change its
+        own role.
       params:
-        userID: { type: string, in: path, required: true }
-        role: { type: string, in: body, required: true, description: "Role: 'owner', 'admin', 'it-admin', 'network-admin', 'member'" }
-      pagination: none
+        userID: *p-user
+        role: { type: string, in: body, required: true, description: "owner, admin, it-admin, network-admin, billing-admin, auditor or member." }
 
     # ============================================================
-    # Auth Keys
+    # User invites
+    # ============================================================
+
+    list_user_invites:
+      method: GET
+      path: /tailnet/{tailnet}/user-invites
+      access: read
+      description: >
+        List open (not yet accepted) invites to join the tailnet (tailnet:
+        "-"): [{id, role, tailnetId, inviterId, email, lastEmailSentAt,
+        inviteUrl}]. Creating invites is not exposed (the API needs an array
+        body).
+      params:
+        tailnet: *p-tailnet
+
+    get_user_invite:
+      method: GET
+      path: /user-invites/{userInviteID}
+      access: read
+      description: "Get one open user invite by id (from list_user_invites)."
+      params:
+        userInviteID: { type: string, in: path, required: true, description: "User invite id." }
+
+    delete_user_invite:
+      method: DELETE
+      path: /user-invites/{userInviteID}
+      access: write
+      description: "Revoke an open user invite. Needs a user-owned token."
+      params:
+        userInviteID: { type: string, in: path, required: true, description: "User invite id." }
+
+    resend_user_invite:
+      method: POST
+      path: /user-invites/{userInviteID}/resend
+      access: write
+      description: "Email a user invite again. Only for invites created with an email; at most one resend per minute; needs a user-owned token."
+      params:
+        userInviteID: { type: string, in: path, required: true, description: "User invite id." }
+
+    # ============================================================
+    # Keys
     # ============================================================
 
     list_keys:
       method: GET
       path: /tailnet/{tailnet}/keys
       access: read
-      description: "List all auth keys and API access tokens in the tailnet"
+      description: >
+        List active keys (tailnet: "-"): [{id, keyType, description, created,
+        expires, expirySeconds, capabilities, scopes, tags, userId}]. keyType
+        is auth (device auth key), api (API access token), client (OAuth
+        client) or federated. With a user-owned token only that user's keys
+        are listed unless all is true. Secrets are never included.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        all: { type: boolean, in: query, description: "Include expired keys when true" }
+        tailnet: *p-tailnet
+        all: { type: boolean, in: query, description: "true lists every key of the tailnet, not only the caller's." }
+      response:
+        result_path: "$.keys"
 
     get_key:
       method: GET
       path: /tailnet/{tailnet}/keys/{keyID}
       access: read
-      description: "Get details of a specific key"
+      description: "Get one key by id (tailnet: \"-\"): type, description, capabilities or scopes, tags, created, expires, revoked, invalid. Never contains the secret."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        keyID: { type: string, in: path, required: true }
-      pagination: none
+        tailnet: *p-tailnet
+        keyID: { type: string, in: path, required: true, description: "Key id, e.g. \"kXXXXXXCNTRL\"." }
 
     create_auth_key:
       method: POST
       path: /tailnet/{tailnet}/keys
       access: write
-      description: "Create a new auth key for device registration"
+      description: >
+        Create a device auth key (tailnet: "-"). capabilities is {devices:
+        {create: {reusable, ephemeral, preauthorized, tags: ["tag:ci"]}}}:
+        ephemeral devices disappear when they go offline, preauthorized skips
+        device approval, tags are mandatory when the token itself is tagged.
+        expirySeconds defaults to 90 days. Returns {id, key, created, expires,
+        capabilities}; key is the secret, shown only in this response.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        capabilities: { type: object, in: body, required: true, description: "Key capabilities object with devices.create settings (reusable, ephemeral, preauthorized, tags)" }
-        expirySeconds: { type: integer, in: body, description: "Key expiry in seconds (default: 86400)" }
-        description: { type: string, in: body, description: "Human-readable description of the key" }
-      pagination: none
+        tailnet: *p-tailnet
+        capabilities: { type: object, in: body, required: true, description: "{devices: {create: {reusable, ephemeral, preauthorized, tags}}}." }
+        expirySeconds: { type: integer, in: body, description: "Lifetime in seconds (default 7776000 = 90 days)." }
+        description: { type: string, in: body, description: "Purpose, up to 50 characters (letters, digits, spaces, hyphens)." }
 
     delete_key:
       method: DELETE
       path: /tailnet/{tailnet}/keys/{keyID}
-      access: write
-      description: "Revoke and delete a key"
+      access: dangerous
+      description: >
+        Revoke a key (auth key, API access token, OAuth client or federated
+        identity) for good. Revoking the token ToolMesh itself uses cuts this
+        backend off. Right after the delete, get_key still returns the key,
+        marked invalid: true.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        keyID: { type: string, in: path, required: true }
-      pagination: none
+        tailnet: *p-tailnet
+        keyID: { type: string, in: path, required: true, description: "Key id." }
 
     # ============================================================
     # DNS
@@ -410,138 +714,237 @@ backend:
       method: GET
       path: /tailnet/{tailnet}/dns/nameservers
       access: read
-      description: "Get the global DNS nameservers for the tailnet"
+      description: "Get the global DNS nameservers of the tailnet (tailnet: \"-\"): {dns: [\"192.0.2.53\", ...]}."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
     set_dns_nameservers:
       method: POST
       path: /tailnet/{tailnet}/dns/nameservers
-      access: write
-      description: "Set the global DNS nameservers (replaces existing list)"
+      access: admin
+      description: >
+        Replace the global DNS nameservers (tailnet: "-"). Pass the complete
+        list. An empty list switches MagicDNS off until set_dns_preferences
+        turns it on again. Returns {dns, magicDNS}.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        dns: { type: array, in: body, required: true, description: "Array of DNS nameserver IPs, e.g. ['8.8.8.8', '1.1.1.1']" }
-      pagination: none
+        tailnet: *p-tailnet
+        dns: { type: array, in: body, required: true, description: "Complete list of nameserver IPs." }
 
     get_dns_searchpaths:
       method: GET
       path: /tailnet/{tailnet}/dns/searchpaths
       access: read
-      description: "Get DNS search paths for the tailnet"
+      description: "Get the DNS search domains of the tailnet (tailnet: \"-\"): {searchPaths: [...]}."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
     set_dns_searchpaths:
       method: POST
       path: /tailnet/{tailnet}/dns/searchpaths
-      access: write
-      description: "Set DNS search paths (replaces existing list)"
+      access: admin
+      description: "Replace the DNS search domains (tailnet: \"-\"), e.g. [\"corp.example.com\"]. Pass the complete list."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        searchPaths: { type: array, in: body, required: true, description: "Array of search domains, e.g. ['corp.example.com']" }
-      pagination: none
+        tailnet: *p-tailnet
+        searchPaths: { type: array, in: body, required: true, description: "Complete list of search domains." }
 
     get_dns_preferences:
       method: GET
       path: /tailnet/{tailnet}/dns/preferences
       access: read
-      description: "Get DNS preferences (MagicDNS status)"
+      description: "Get the DNS preferences of the tailnet (tailnet: \"-\"): {magicDNS: true|false}."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
     set_dns_preferences:
       method: POST
       path: /tailnet/{tailnet}/dns/preferences
-      access: write
-      description: "Set DNS preferences (enable/disable MagicDNS)"
+      access: admin
+      description: "Switch MagicDNS on or off (tailnet: \"-\"). Turning it on fails while the tailnet has no global nameserver."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        magicDNS: { type: boolean, in: body, required: true }
-      pagination: none
+        tailnet: *p-tailnet
+        magicDNS: { type: boolean, in: body, required: true, description: "true enables MagicDNS." }
 
     get_dns_split:
       method: GET
       path: /tailnet/{tailnet}/dns/split-dns
       access: read
-      description: "Get split DNS configuration"
+      description: "Get the split DNS map of the tailnet (tailnet: \"-\"): {\"corp.example.com\": [\"192.0.2.53\"], ...}. Change it with patch_dns_split or set_dns_configuration."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
-    set_dns_split:
-      method: PUT
-      path: /tailnet/{tailnet}/dns/split-dns
-      access: write
-      description: "Replace the entire split DNS configuration"
+    get_dns_configuration:
+      method: GET
+      path: /tailnet/{tailnet}/dns/configuration
+      access: read
+      description: >
+        Get the whole DNS configuration in one object (tailnet: "-"):
+        {nameservers: [{address, useWithExitNode}], splitDNS: {"domain":
+        [{address, useWithExitNode}]}, searchPaths: [...], preferences:
+        {overrideLocalDNS, magicDNS}}.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      content_type: application/json
-      pagination: none
+        tailnet: *p-tailnet
 
-    patch_dns_split:
-      method: PATCH
-      path: /tailnet/{tailnet}/dns/split-dns
-      access: write
-      description: "Merge updates into the split DNS configuration (existing entries preserved)"
+    set_dns_configuration:
+      method: POST
+      path: /tailnet/{tailnet}/dns/configuration
+      access: admin
+      description: >
+        Replace the WHOLE DNS configuration of the tailnet (tailnet: "-"). All
+        four sections are required: read them with get_dns_configuration,
+        change what you need and send everything back. nameservers and the
+        splitDNS lists hold resolvers {address, useWithExitNode?};
+        preferences is {overrideLocalDNS, magicDNS}. overrideLocalDNS true
+        makes devices use these nameservers instead of their local DNS.
+        Returns the new configuration. For split DNS changes alone prefer
+        patch_dns_split.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      content_type: application/json
-      pagination: none
+        tailnet: *p-tailnet
+        nameservers: { type: array, in: body, required: true, description: "Global resolvers: [{address, useWithExitNode?}]." }
+        splitDNS: { type: object, in: body, required: true, description: "{\"domain\": [{address, useWithExitNode?}]}; {} for none." }
+        searchPaths: { type: array, in: body, required: true, description: "Search domains." }
+        preferences: { type: object, in: body, required: true, description: "{overrideLocalDNS: bool, magicDNS: bool}." }
 
     # ============================================================
-    # ACL / Policy File
+    # Policy file (ACL)
     # ============================================================
 
     get_acl:
       method: GET
       path: /tailnet/{tailnet}/acl
       access: read
-      description: "Get the current ACL/policy file. Returns ETag header for concurrency control."
+      description: >
+        Get the tailnet policy file (tailnet: "-"). By default the result is
+        the HuJSON text with comments; Accept "application/json" returns a
+        JSON object instead (comments dropped), the form set_acl,
+        validate_acl and preview_acl take. details true returns {acl
+        (base64-encoded HuJSON), warnings, errors}, useful to see policy
+        warnings such as unknown users in groups.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
+        Accept: *p-accept
+        details: { type: boolean, in: query, description: "true returns {acl (base64 HuJSON), warnings, errors}." }
 
     set_acl:
       method: POST
       path: /tailnet/{tailnet}/acl
       access: admin
-      description: "Replace the ACL/policy file. Use If-Match header with ETag for optimistic concurrency."
+      description: >
+        Replace the WHOLE policy file with a JSON policy built from the section
+        parameters (tailnet: "-"): acls, grants, groups, hosts, tagOwners,
+        autoApprovers, ssh, sshTests, tests, nodeAttrs, postures,
+        defaultSrcPosture, ipsets, derpMap, disableIPv4, OneCGNATRoute,
+        randomizeClientPort. Sections you omit are deleted, and the stored file
+        loses all HuJSON comments (set_acl_hujson keeps them). Safe flow:
+        get_acl with Accept "application/json", edit, validate_acl, then
+        set_acl. Tailscale rejects a policy that does not parse or whose tests
+        fail (400, nothing changes) and answers 412 when If-Match does not
+        match. Returns the stored policy (HuJSON text unless Accept is
+        "application/json").
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
+        If-Match: *p-if-match
+        Accept: *p-accept
+        acls: *s-acls
+        grants: *s-grants
+        groups: *s-groups
+        hosts: *s-hosts
+        tagOwners: *s-tag-owners
+        autoApprovers: *s-auto-approvers
+        ssh: *s-ssh
+        sshTests: *s-ssh-tests
+        tests: *s-tests
+        nodeAttrs: *s-node-attrs
+        postures: *s-postures
+        defaultSrcPosture: *s-default-src-posture
+        ipsets: *s-ipsets
+        derpMap: *s-derp-map
+        disableIPv4: *s-disable-ipv4
+        OneCGNATRoute: *s-one-cgnat-route
+        randomizeClientPort: *s-randomize-client-port
+
+    set_acl_hujson:
+      method: POST
+      path: /tailnet/{tailnet}/acl
+      access: admin
+      description: >
+        Replace the WHOLE policy file with a HuJSON file sent unchanged, so
+        comments and formatting survive (tailnet: "-"). policy_file is an
+        https URL or a tm-blob:// handle of the file, e.g. the raw URL of a
+        policy kept in a repository. Same rules as set_acl: failing tests or
+        parse errors give 400, a stale If-Match gives 412, and nothing
+        changes then.
+      content_type: application/hujson
+      params:
+        tailnet: *p-tailnet
+        policy_file: { type: file_url, in: body, required: true, description: "URL or tm-blob:// handle of the HuJSON policy file." }
+        If-Match: *p-if-match
+        Accept: *p-accept
 
     preview_acl:
       method: POST
       path: /tailnet/{tailnet}/acl/preview
       access: read
-      description: "Preview how ACL rules apply to a specific user or IP:port"
+      description: >
+        Show which rules of a policy match a user or a destination, without
+        saving anything (tailnet: "-"). type "user" with previewFor = the
+        user's login email lists the rules that let this user reach something;
+        type "ipport" with previewFor = "100.x.y.z:22" lists the rules that
+        allow traffic to that address and port. The policy to evaluate is the
+        body: pass its sections like set_acl. preview_current_acl does this for
+        the live policy. Returns {matches: [{users, ports, lineNumber}], type,
+        previewFor}.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        type: { type: string, in: query, required: true, description: "'user' or 'ipport'" }
-        previewFor: { type: string, in: query, required: true, description: "User email or IP:port to preview rules for" }
-      pagination: none
+        tailnet: *p-tailnet
+        type: { type: string, in: query, required: true, description: "\"user\" or \"ipport\"." }
+        previewFor: { type: string, in: query, required: true, description: "User login email (type user) or \"ip:port\" (type ipport)." }
+        acls: *s-acls
+        grants: *s-grants
+        groups: *s-groups
+        hosts: *s-hosts
+        tagOwners: *s-tag-owners
+        autoApprovers: *s-auto-approvers
+        ssh: *s-ssh
+        sshTests: *s-ssh-tests
+        tests: *s-tests
+        nodeAttrs: *s-node-attrs
+        postures: *s-postures
+        defaultSrcPosture: *s-default-src-posture
+        ipsets: *s-ipsets
+        derpMap: *s-derp-map
+        disableIPv4: *s-disable-ipv4
+        OneCGNATRoute: *s-one-cgnat-route
+        randomizeClientPort: *s-randomize-client-port
 
     validate_acl:
       method: POST
       path: /tailnet/{tailnet}/acl/validate
       access: read
-      description: "Validate an ACL policy without applying it"
+      description: >
+        Check a candidate policy file without saving it (tailnet: "-"):
+        Tailscale parses it and runs its tests and sshTests. Pass the sections
+        like set_acl; include the tests, because they are the safety net
+        against locking anyone out. A valid policy returns an empty result; a
+        problem returns {message, data: [{user, errors}]} describing the
+        failing tests or parse errors.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
-
-    test_acl:
-      method: POST
-      path: /tailnet/{tailnet}/acl/test
-      access: read
-      description: "Run the test cases defined in the ACL policy"
-      params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
+        acls: *s-acls
+        grants: *s-grants
+        groups: *s-groups
+        hosts: *s-hosts
+        tagOwners: *s-tag-owners
+        autoApprovers: *s-auto-approvers
+        ssh: *s-ssh
+        sshTests: *s-ssh-tests
+        tests: *s-tests
+        nodeAttrs: *s-node-attrs
+        postures: *s-postures
+        defaultSrcPosture: *s-default-src-posture
+        ipsets: *s-ipsets
+        derpMap: *s-derp-map
+        disableIPv4: *s-disable-ipv4
+        OneCGNATRoute: *s-one-cgnat-route
+        randomizeClientPort: *s-randomize-client-port
 
     # ============================================================
     # Webhooks
@@ -551,67 +954,74 @@ backend:
       method: GET
       path: /tailnet/{tailnet}/webhooks
       access: read
-      description: "List all webhook endpoints in the tailnet"
+      description: "List the webhook endpoints of the tailnet (tailnet: \"-\"): [{endpointId, endpointUrl, providerType, creatorLoginName, created, lastModified, subscriptions}]; null when there are none."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
+        tailnet: *p-tailnet
+      response:
+        result_path: "$.webhooks"
 
     create_webhook:
       method: POST
       path: /tailnet/{tailnet}/webhooks
       access: write
-      description: "Create a new webhook endpoint"
+      description: >
+        Create a webhook endpoint (tailnet: "-"). providerType "slack",
+        "mattermost", "googlechat" or "discord" formats the events for that
+        service; omit it for plain JSON. subscriptions lists event types:
+        nodeCreated, nodeNeedsApproval, nodeApproved, nodeKeyExpiringInOneDay,
+        nodeKeyExpired, nodeDeleted, nodeSigned, nodeNeedsSignature,
+        policyUpdate, userCreated, userNeedsApproval, userSuspended,
+        userRestored, userDeleted, userApproved, userRoleUpdated,
+        subnetIPForwardingNotEnabled, exitNodeIPForwardingNotEnabled.
+        Returns the endpoint including secret,
+        the signing key for the Tailscale-Webhook-Signature header; it is
+        shown only here and after rotate_webhook_secret.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        endpointUrl: { type: string, in: body, required: true, description: "URL to receive webhook events" }
-        providerType: { type: string, in: body, description: "Provider type, e.g. 'slack', 'discord', or empty for generic" }
-        subscriptions: { type: array, in: body, required: true, description: "Array of event types to subscribe to" }
-      pagination: none
+        tailnet: *p-tailnet
+        endpointUrl: { type: string, in: body, required: true, description: "HTTPS URL that receives the events." }
+        providerType: { type: string, in: body, description: "slack, mattermost, googlechat or discord; omit for generic JSON." }
+        subscriptions: { type: array, in: body, required: true, description: "Event types to send." }
 
     get_webhook:
       method: GET
       path: /webhooks/{endpointID}
       access: read
-      description: "Get details of a webhook endpoint"
+      description: "Get one webhook endpoint by endpointId (without its secret)."
       params:
-        endpointID: { type: string, in: path, required: true }
-      pagination: none
+        endpointID: { type: string, in: path, required: true, description: "Webhook endpointId." }
 
     update_webhook:
       method: PATCH
       path: /webhooks/{endpointID}
       access: write
-      description: "Update a webhook endpoint's subscriptions"
+      description: "Replace the event subscriptions of a webhook endpoint. The URL cannot be changed; create a new endpoint instead."
       params:
-        endpointID: { type: string, in: path, required: true }
-        subscriptions: { type: array, in: body, description: "Updated array of event types" }
-      pagination: none
+        endpointID: { type: string, in: path, required: true, description: "Webhook endpointId." }
+        subscriptions: { type: array, in: body, required: true, description: "Complete list of event types." }
 
     delete_webhook:
       method: DELETE
       path: /webhooks/{endpointID}
       access: write
-      description: "Delete a webhook endpoint"
+      description: "Delete a webhook endpoint; no further events are sent to it."
       params:
-        endpointID: { type: string, in: path, required: true }
-      pagination: none
+        endpointID: { type: string, in: path, required: true, description: "Webhook endpointId." }
 
     test_webhook:
       method: POST
       path: /webhooks/{endpointID}/test
       access: write
-      description: "Send a test event to a webhook endpoint"
+      description: "Queue a test event (type \"test\") to the endpoint; it arrives within seconds. Answers 202."
       params:
-        endpointID: { type: string, in: path, required: true }
-      pagination: none
+        endpointID: { type: string, in: path, required: true, description: "Webhook endpointId." }
 
     rotate_webhook_secret:
       method: POST
       path: /webhooks/{endpointID}/rotate
       access: admin
-      description: "Rotate the signing secret for a webhook endpoint"
+      description: "Generate a new signing secret for a webhook endpoint. Returns the endpoint with the new secret, shown only here; the receiver must switch to it."
       params:
-        endpointID: { type: string, in: path, required: true }
-      pagination: none
+        endpointID: { type: string, in: path, required: true, description: "Webhook endpointId." }
 
     # ============================================================
     # Contacts
@@ -621,211 +1031,515 @@ backend:
       method: GET
       path: /tailnet/{tailnet}/contacts
       access: read
-      description: "Get tailnet contact emails (account, support, security)"
+      description: "Get the tailnet's contact addresses (tailnet: \"-\"): {account, support, security}, each {email, fallbackEmail?, needsVerification}."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
     update_contact:
       method: PATCH
       path: /tailnet/{tailnet}/contacts/{contactType}
       access: admin
-      description: "Update a contact email address"
+      description: "Change one contact address (tailnet: \"-\"; contactType account, support or security). A new address gets a verification email and stays pending until confirmed."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        contactType: { type: string, in: path, required: true, description: "'account', 'support', or 'security'" }
-        email: { type: string, in: body, required: true }
-      pagination: none
+        tailnet: *p-tailnet
+        contactType: *p-contact-type
+        email: { type: string, in: body, required: true, description: "New email address." }
 
     resend_contact_verification:
       method: POST
       path: /tailnet/{tailnet}/contacts/{contactType}/resend-verification-email
       access: admin
-      description: "Resend verification email for a contact"
+      description: "Resend the verification email of a contact whose verification is still pending (tailnet: \"-\")."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        contactType: { type: string, in: path, required: true, description: "'account', 'support', or 'security'" }
-      pagination: none
+        tailnet: *p-tailnet
+        contactType: *p-contact-type
 
     # ============================================================
-    # Tailnet Settings
+    # Tailnet settings
     # ============================================================
 
     get_tailnet_settings:
       method: GET
       path: /tailnet/{tailnet}/settings
       access: read
-      description: "Get tailnet-wide settings (auto-updates, approval, key duration, etc.)"
+      description: >
+        Get the tailnet settings (tailnet: "-"): devicesApprovalOn,
+        devicesAutoUpdatesOn, devicesKeyDurationDays, usersApprovalOn,
+        usersRoleAllowedToJoinExternalTailnets, networkFlowLoggingOn,
+        routeSelection, regionalRoutingOn, postureIdentityCollectionOn,
+        httpsEnabled, aclsExternallyManagedOn, aclsExternalLink,
+        adminConsoleSessionTimeoutMinutes. Fields the token may not read are
+        left out.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-      pagination: none
+        tailnet: *p-tailnet
 
     update_tailnet_settings:
       method: PATCH
       path: /tailnet/{tailnet}/settings
       access: admin
-      description: "Update tailnet settings (partial update)"
+      description: >
+        Change tailnet settings; only the fields you pass change (tailnet:
+        "-"). devicesKeyDurationDays is the node key lifetime (1 to 180).
+        usersRoleAllowedToJoinExternalTailnets is none, admin or member.
+        routeSelection is active-passive-failover, regional-routing,
+        regional-routing-failover or magicroute (replaces the read-only
+        regionalRoutingOn). aclsExternallyManagedOn locks the policy editor in
+        the admin console for GitOps setups. Returns the settings.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        devicesApprovalOn: { type: boolean, in: body }
-        devicesAutoUpdatesOn: { type: boolean, in: body }
-        devicesKeyDurationDays: { type: integer, in: body }
-        usersApprovalOn: { type: boolean, in: body }
-        usersRoleAllowedToJoinExternalTailnets: { type: string, in: body }
-        networkFlowLoggingOn: { type: boolean, in: body }
-        regionalRoutingOn: { type: boolean, in: body }
-        postureIdentityCollectionOn: { type: boolean, in: body }
-      pagination: none
+        tailnet: *p-tailnet
+        devicesApprovalOn: { type: boolean, in: body, description: "Require admin approval for new devices." }
+        devicesAutoUpdatesOn: { type: boolean, in: body, description: "Auto-update clients that support it." }
+        devicesKeyDurationDays: { type: integer, in: body, description: "Node key lifetime in days." }
+        usersApprovalOn: { type: boolean, in: body, description: "Require admin approval for new users." }
+        usersRoleAllowedToJoinExternalTailnets: { type: string, in: body, description: "none, admin or member." }
+        networkFlowLoggingOn: { type: boolean, in: body, description: "Network flow logs (plan-dependent)." }
+        routeSelection: { type: string, in: body, description: "active-passive-failover, regional-routing, regional-routing-failover or magicroute." }
+        postureIdentityCollectionOn: { type: boolean, in: body, description: "Collect device identifiers for posture checks." }
+        httpsEnabled: { type: boolean, in: body, description: "Allow HTTPS certificates for MagicDNS names." }
+        aclsExternallyManagedOn: { type: boolean, in: body, description: "Block policy edits in the admin console." }
+        aclsExternalLink: { type: string, in: body, description: "Link to the external policy source shown in the admin console." }
+        adminConsoleSessionTimeoutMinutes: { type: integer, in: body, description: "Admin console session timeout; 0 disables it." }
 
     # ============================================================
-    # Posture Integrations
+    # Posture integrations
     # ============================================================
 
     list_posture_integrations:
       method: GET
       path: /tailnet/{tailnet}/posture/integrations
       access: read
-      description: "List device posture integrations (CrowdStrike, Intune, Jamf, etc.)"
+      description: "List the device posture integrations (tailnet: \"-\"): [{id, provider, cloudId, clientId, tenantId, configUpdated, status: {lastSync, error, providerHostCount, matchedCount}}]. Secrets are not returned."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
+        tailnet: *p-tailnet
+      response:
+        result_path: "$.integrations"
 
     create_posture_integration:
       method: POST
       path: /tailnet/{tailnet}/posture/integrations
       access: admin
-      description: "Create a new posture integration"
+      description: >
+        Connect a device posture provider (tailnet: "-"): provider "falcon"
+        (CrowdStrike), "intune", "jamfpro", "kandji", "kolide" or
+        "sentinelone"; one integration per provider. clientSecret is required.
+        cloudId selects the provider cloud (Falcon: us-1, us-2, eu-1, us-gov;
+        Intune: global or us-gov); tenantId is for Intune only.
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        provider: { type: string, in: body, required: true, description: "Provider: 'falcon', 'intune', 'jamfpro', 'kandji', 'kolide', 'sentinelone'" }
-        cloudId: { type: string, in: body }
-        clientId: { type: string, in: body }
-        tenantId: { type: string, in: body }
-        clientSecret: { type: string, in: body }
-      pagination: none
+        tailnet: *p-tailnet
+        provider: { type: string, in: body, required: true, description: "falcon, intune, jamfpro, kandji, kolide or sentinelone." }
+        clientSecret: { type: string, in: body, required: true, description: "Provider secret (API key, token)." }
+        cloudId: { type: string, in: body, description: "Provider cloud or instance." }
+        clientId: { type: string, in: body, description: "Provider client or application id." }
+        tenantId: { type: string, in: body, description: "Intune directory (tenant) id." }
 
     get_posture_integration:
       method: GET
       path: /posture/integrations/{integrationID}
       access: read
-      description: "Get details of a posture integration"
+      description: "Get one posture integration with its sync status (lastSync, error, matched device counts)."
       params:
-        integrationID: { type: string, in: path, required: true }
-      pagination: none
+        integrationID: { type: string, in: path, required: true, description: "Posture integration id." }
 
     update_posture_integration:
       method: PATCH
       path: /posture/integrations/{integrationID}
       access: admin
-      description: "Update a posture integration"
+      description: "Change a posture integration; omit clientSecret to keep the stored one. The provider cannot be changed."
       params:
-        integrationID: { type: string, in: path, required: true }
-        cloudId: { type: string, in: body }
-        clientId: { type: string, in: body }
-        tenantId: { type: string, in: body }
-        clientSecret: { type: string, in: body }
-      pagination: none
+        integrationID: { type: string, in: path, required: true, description: "Posture integration id." }
+        cloudId: { type: string, in: body, description: "Provider cloud or instance." }
+        clientId: { type: string, in: body, description: "Provider client or application id." }
+        tenantId: { type: string, in: body, description: "Intune directory (tenant) id." }
+        clientSecret: { type: string, in: body, description: "New provider secret." }
 
     delete_posture_integration:
       method: DELETE
       path: /posture/integrations/{integrationID}
       access: admin
-      description: "Delete a posture integration"
+      description: "Remove a posture integration; its attributes disappear from devices."
       params:
-        integrationID: { type: string, in: path, required: true }
-      pagination: none
+        integrationID: { type: string, in: path, required: true, description: "Posture integration id." }
 
     # ============================================================
-    # Log Streaming
+    # Logs and log streaming
     # ============================================================
+
+    list_configuration_audit_logs:
+      method: GET
+      path: /tailnet/{tailnet}/logging/configuration
+      access: read
+      description: >
+        Read the configuration audit log of the tailnet (tailnet: "-"): who
+        changed what, oldest first, as [{eventTime, origin, actor: {id, type,
+        loginName, displayName}, target: {id, name, type, property}, type,
+        action, old, new, actionDetails, eventGroupID}]. start and end (RFC
+        3339) are required; keep the window short on busy tailnets. Optional
+        single-value filters: actor (actor id, or "~text" to search login and
+        display names), target (substring of a target), event (event name).
+      params:
+        tailnet: *p-tailnet
+        start: { type: string, in: query, required: true, description: "Window start, RFC 3339." }
+        end: { type: string, in: query, required: true, description: "Window end, RFC 3339." }
+        actor: { type: string, in: query, description: "Actor id or \"~search\"." }
+        target: { type: string, in: query, description: "Substring matched against the targets." }
+        event: { type: string, in: query, description: "Event name to keep." }
+      response:
+        result_path: "$.logs"
+
+    list_network_flow_logs:
+      method: GET
+      path: /tailnet/{tailnet}/logging/network
+      access: read
+      description: >
+        Read network flow logs (who talked to whom, with byte and packet
+        counts) for a time window (tailnet: "-"; start and end in RFC 3339).
+        Needs network flow logging enabled and a plan that includes it;
+        otherwise the API answers 403 "feature not available on current
+        billing plan". Responses grow fast; keep windows to minutes.
+      params:
+        tailnet: *p-tailnet
+        start: { type: string, in: query, required: true, description: "Window start, RFC 3339." }
+        end: { type: string, in: query, required: true, description: "Window end, RFC 3339." }
+      response:
+        result_path: "$.logs"
 
     get_log_stream_config:
       method: GET
       path: /tailnet/{tailnet}/logging/{logType}/stream
       access: read
-      description: "Get log stream configuration for a log type"
+      description: "Get the log streaming destination for logType configuration or network (tailnet: \"-\"). Plan-dependent: 403 \"feature not available on current billing plan\" without log streaming."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        logType: { type: string, in: path, required: true, description: "'configuration' or 'network'" }
-      pagination: none
+        tailnet: *p-tailnet
+        logType: *p-log-type
 
     set_log_stream_config:
       method: PUT
       path: /tailnet/{tailnet}/logging/{logType}/stream
       access: admin
-      description: "Set log stream destination (Splunk, Elastic, Datadog, S3, etc.)"
+      description: >
+        Stream configuration or network logs to a SIEM or bucket (tailnet:
+        "-"). destinationType splunk, elastic, panther, cribl, crowdstrike,
+        datadog or axiom needs url plus token (and user where the target wants
+        one); s3 needs s3Bucket, s3Region and s3AuthenticationType (rolearn
+        with s3RoleArn, or accesskey with s3AccessKeyId and
+        s3SecretAccessKey); gcs needs gcsBucket and gcsCredentials.
+        compressionFormat zstd, gzip or none. Plan-dependent (403 without log
+        streaming).
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        logType: { type: string, in: path, required: true, description: "'configuration' or 'network'" }
-        destinationType: { type: string, in: body, required: true, description: "'splunk', 'elastic', 'panther', 'cribl', 'datadog', 'axiom', 's3'" }
-        url: { type: string, in: body, description: "Destination URL (for non-S3 destinations)" }
-        token: { type: string, in: body, description: "Auth token for the destination" }
-        s3Bucket: { type: string, in: body }
-        s3Region: { type: string, in: body }
-        s3KeyPrefix: { type: string, in: body }
-        s3AuthenticationType: { type: string, in: body }
-        s3AccessKeyId: { type: string, in: body }
-        s3SecretAccessKey: { type: string, in: body }
-        s3RoleArn: { type: string, in: body }
-        s3ExternalId: { type: string, in: body }
-      pagination: none
+        tailnet: *p-tailnet
+        logType: *p-log-type
+        destinationType: { type: string, in: body, required: true, description: "splunk, elastic, panther, cribl, crowdstrike, datadog, axiom, s3 or gcs." }
+        url: { type: string, in: body, description: "Endpoint URL (not needed for s3/gcs)." }
+        user: { type: string, in: body, description: "Username for the endpoint, where required." }
+        token: { type: string, in: body, description: "Token or password for the endpoint." }
+        uploadPeriodMinutes: { type: integer, in: body, description: "Minutes between uploads." }
+        compressionFormat: { type: string, in: body, description: "zstd, gzip or none (default none)." }
+        s3Bucket: { type: string, in: body, description: "S3 bucket." }
+        s3Region: { type: string, in: body, description: "S3 region." }
+        s3KeyPrefix: { type: string, in: body, description: "Optional S3 key prefix." }
+        s3AuthenticationType: { type: string, in: body, description: "rolearn (recommended) or accesskey." }
+        s3AccessKeyId: { type: string, in: body, description: "S3 access key id (accesskey)." }
+        s3SecretAccessKey: { type: string, in: body, description: "S3 secret access key (accesskey)." }
+        s3RoleArn: { type: string, in: body, description: "IAM role ARN (rolearn)." }
+        gcsBucket: { type: string, in: body, description: "GCS bucket." }
+        gcsKeyPrefix: { type: string, in: body, description: "Optional GCS key prefix." }
+        gcsScopes: { type: array, in: body, description: "GCS scopes for writing to the bucket." }
+        gcsCredentials: { type: string, in: body, description: "GCS workload identity credentials (JSON string)." }
 
     delete_log_stream_config:
       method: DELETE
       path: /tailnet/{tailnet}/logging/{logType}/stream
       access: admin
-      description: "Delete log stream configuration"
+      description: "Stop log streaming for logType configuration or network and delete its destination (tailnet: \"-\")."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        logType: { type: string, in: path, required: true, description: "'configuration' or 'network'" }
-      pagination: none
+        tailnet: *p-tailnet
+        logType: *p-log-type
 
     get_log_stream_status:
       method: GET
-      path: /tailnet/{tailnet}/logging/{logType}/status
+      path: /tailnet/{tailnet}/logging/{logType}/stream/status
       access: read
-      description: "Get current status of log streaming"
+      description: "Get the delivery status of log streaming for logType configuration or network (tailnet: \"-\"): lastActivity, lastError, sent bytes, entries and requests, failed requests and current rates."
       params:
-        tailnet: { type: string, in: path, required: true, default: "-" }
-        logType: { type: string, in: path, required: true, description: "'configuration' or 'network'" }
-      pagination: none
+        tailnet: *p-tailnet
+        logType: *p-log-type
+
+    # ============================================================
+    # Services
+    # ============================================================
+
+    list_services:
+      method: GET
+      path: /tailnet/{tailnet}/services
+      access: read
+      description: "List the Tailscale Services of the tailnet (tailnet: \"-\"): [{name (\"svc:...\"), displayName, addrs (IPv4 then IPv6), comment, ports (\"tcp:443\"), tags}]."
+      params:
+        tailnet: *p-tailnet
+      response:
+        result_path: "$.vipServices"
+
+    get_service:
+      method: GET
+      path: /tailnet/{tailnet}/services/{serviceName}
+      access: read
+      description: "Get one Service by name, e.g. \"svc:web\" (tailnet: \"-\"): name, displayName, addrs, comment, ports, tags."
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+
+    update_service:
+      method: PUT
+      path: /tailnet/{tailnet}/services/{serviceName}
+      access: write
+      description: >
+        Create or update a Service (tailnet: "-"). serviceName is the current
+        name ("svc:web"); body name must equal it when creating and renames
+        the Service when it differs. ports lists "tcp:<port>" entries (tcp only)
+        or "do-not-validate". addrs: omit or one IPv4 on create. Updating an
+        existing Service needs addrs with both of its addresses (IPv4 and
+        IPv6, as get_service returns them), otherwise 400 "addrs must contain
+        2 elements"; only the IPv4 may change. Devices host a
+        Service by advertising it and need approval (see
+        set_service_device_approval or autoApprovers.services in the policy).
+        Returns the Service.
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+        name: { type: string, in: body, required: true, description: "Service name with svc: prefix." }
+        displayName: { type: string, in: body, description: "Label, up to 64 characters." }
+        ports: { type: array, in: body, description: "[\"tcp:443\", ...]." }
+        comment: { type: string, in: body, description: "Free-text comment." }
+        tags: { type: array, in: body, description: "Tags of the Service, e.g. [\"tag:web\"]." }
+        addrs: { type: array, in: body, description: "Address list, see description." }
+
+    delete_service:
+      method: DELETE
+      path: /tailnet/{tailnet}/services/{serviceName}
+      access: dangerous
+      description: "Delete a Service and release its virtual IPs (tailnet: \"-\"). Clients lose access through the Service name and addresses."
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+
+    list_service_hosts:
+      method: GET
+      path: /tailnet/{tailnet}/services/{serviceName}/devices
+      access: read
+      description: "List the devices that host a Service (tailnet: \"-\"): [{stableNodeID, approvalLevel (not-approved, approved:auto, approved:manual), configured}]; {} when no device hosts it."
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+      response:
+        result_path: "$.hosts"
+
+    get_service_device_approval:
+      method: GET
+      path: /tailnet/{tailnet}/services/{serviceName}/device/{deviceID}/approved
+      access: read
+      description: "Check whether a device may host a Service (tailnet: \"-\"): {approved, autoApproved}."
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+        deviceID: *p-device
+
+    set_service_device_approval:
+      method: POST
+      path: /tailnet/{tailnet}/services/{serviceName}/device/{deviceID}/approved
+      access: write
+      description: "Approve (approved true) or revoke (false) a device as host of a Service (tailnet: \"-\"). Returns {approved, autoApproved}."
+      params:
+        tailnet: *p-tailnet
+        serviceName: *p-service
+        deviceID: *p-device
+        approved: { type: boolean, in: body, required: true, description: "true approves the device as host." }
+
+    # ============================================================
+    # OAuth apps and organization
+    # ============================================================
+
+    list_oauth_apps:
+      method: GET
+      path: /tailnet/{tailnet}/oauth-apps
+      access: read
+      description: "List the OAuth apps (authorization code flow clients) of the tailnet (tailnet: \"-\"): [{id, name, description, redirectURIs, scopes, allowedNodeAttributes, created, updated}]. Client secrets are never returned."
+      params:
+        tailnet: *p-tailnet
+      response:
+        result_path: "$.oauthApps"
+
+    get_oauth_app:
+      method: GET
+      path: /tailnet/{tailnet}/oauth-apps/{appID}
+      access: read
+      description: "Get one OAuth app by id (tailnet: \"-\")."
+      params:
+        tailnet: *p-tailnet
+        appID: { type: string, in: path, required: true, description: "OAuth app id." }
+
+    list_organization_tailnets:
+      method: GET
+      path: /organizations/{organization}/tailnets
+      access: read
+      description: >
+        List the tailnets of the organization ("-" = the token's
+        organization): the original tailnet plus API-only tailnets, as
+        {tailnets: [{id, displayName, orgId, dnsName, createdAt}], cursor,
+        totalCount}. Pass the returned cursor to get the next page (limit up
+        to 100).
+      params:
+        organization: { type: string, in: path, required: true, default: "-", description: "Organization id, or \"-\" for the token's organization." }
+        limit: { type: integer, in: query, description: "Page size, max 100." }
+        cursor: { type: string, in: query, description: "cursor from the previous page." }
+
+  composites:
+
+    preview_current_acl:
+      description: >
+        Show which rules of the LIVE policy file match a user (type "user",
+        previewFor = login email) or a destination (type "ipport", previewFor
+        = "100.x.y.z:22"). Reads the policy as JSON and passes it to
+        preview_acl; nothing is saved. Fails with a list of keys when the
+        policy has a top-level section this file does not declare.
+      access: read
+      timeout: 30s
+      depends_on: [get_acl, preview_acl]
+      params:
+        tailnet:
+          type: string
+          default: "-"
+          description: "Tailnet ID or \"-\"."
+        type:
+          type: string
+          required: true
+          description: "\"user\" or \"ipport\"."
+        previewFor:
+          type: string
+          required: true
+          description: "Login email or \"ip:port\"."
+      code: |
+        const SECTIONS = ["acls", "grants", "groups", "hosts", "tagOwners", "autoApprovers",
+          "ssh", "sshTests", "tests", "nodeAttrs", "postures", "defaultSrcPosture", "ipsets",
+          "derpMap", "disableIPv4", "OneCGNATRoute", "randomizeClientPort"];
+        const tailnet = params.tailnet || "-";
+        const policy = await api.get_acl({ tailnet, Accept: "application/json" });
+        if (!policy || typeof policy !== "object") {
+          throw new Error("get_acl did not return a JSON policy object");
+        }
+        const unknown = Object.keys(policy).filter(k => !SECTIONS.includes(k));
+        if (unknown.length > 0) {
+          throw new Error("policy has sections this DADL does not declare: " + unknown.join(", "));
+        }
+        const args = { tailnet, type: params.type, previewFor: params.previewFor };
+        for (const k of SECTIONS) {
+          if (policy[k] !== undefined) args[k] = policy[k];
+        }
+        return await api.preview_acl(args);
+
+    patch_dns_split:
+      description: >
+        Add, change or remove split DNS domains and keep everything else
+        (tailnet: "-"). domains maps a domain to its nameservers, as IP strings
+        or resolver objects {address, useWithExitNode}, or to null to remove
+        the domain: {"corp.example.com": ["192.0.2.53"], "old.example.org":
+        null}. Reads the DNS configuration, merges the change and writes the
+        whole configuration back with set_dns_configuration; another change in
+        between is overwritten. Returns the new splitDNS map.
+      access: admin
+      timeout: 30s
+      depends_on: [get_dns_configuration, set_dns_configuration]
+      params:
+        tailnet:
+          type: string
+          default: "-"
+          description: "Tailnet ID or \"-\"."
+        domains:
+          type: object
+          required: true
+          description: "{\"domain\": [nameservers] or null}."
+      code: |
+        const tailnet = params.tailnet || "-";
+        const domains = params.domains;
+        if (!domains || typeof domains !== "object" || Array.isArray(domains)) {
+          throw new Error("domains must be an object {\"domain\": [nameservers] or null}");
+        }
+        const cfg = await api.get_dns_configuration({ tailnet });
+        for (const k of ["nameservers", "splitDNS", "searchPaths", "preferences"]) {
+          if (!cfg || !(k in cfg)) {
+            throw new Error("get_dns_configuration returned no " + k + "; refusing to write a partial configuration");
+          }
+        }
+        const split = Object.assign({}, cfg.splitDNS || {});
+        for (const domain of Object.keys(domains)) {
+          const val = domains[domain];
+          if (val === null) {
+            delete split[domain];
+            continue;
+          }
+          if (!Array.isArray(val) || val.length === 0) {
+            throw new Error("nameservers for " + domain + " must be a non-empty array or null");
+          }
+          split[domain] = val.map(r => (typeof r === "string" ? { address: r } : r));
+        }
+        const res = await api.set_dns_configuration({
+          tailnet,
+          nameservers: cfg.nameservers || [],
+          splitDNS: split,
+          searchPaths: cfg.searchPaths || [],
+          preferences: cfg.preferences,
+        });
+        return { splitDNS: (res && res.splitDNS) || split };
 
   examples:
-    - name: "List and authorize pending devices"
-      description: "Get all devices and authorize any that are pending approval"
+    - name: "Approve devices waiting for approval"
+      description: "Find devices that are not authorized yet and approve them"
       code: |
-        const devices = await api.list_devices({ tailnet: "-" });
-        const pending = devices.devices.filter(d => !d.authorized);
+        const pending = await api.list_devices({ tailnet: "-", authorized: false });
         for (const d of pending) {
-          await api.authorize_device({ deviceID: d.id, authorized: true });
+          await api.authorize_device({ deviceID: d.nodeId, authorized: true });
         }
-        return { authorized: pending.map(d => d.name) };
+        return { approved: pending.map(d => d.name) };
 
-    - name: "Enable subnet routes"
-      description: "Get a device's advertised routes and enable all of them"
+    - name: "Enable all advertised routes of a subnet router"
+      description: "Look up a device by hostname and enable every route it advertises"
       code: |
-        const routes = await api.get_device_routes({ deviceID: "12345" });
-        await api.set_device_routes({
-          deviceID: "12345",
+        const [router] = await api.list_devices({ tailnet: "-", hostname: "subnet-router" });
+        const routes = await api.get_device_routes({ deviceID: router.nodeId });
+        return await api.set_device_routes({
+          deviceID: router.nodeId,
           routes: routes.advertisedRoutes
         });
-        return routes.advertisedRoutes;
 
-    - name: "Create ephemeral auth key"
-      description: "Create an ephemeral, preauthorized auth key for CI/CD"
+    - name: "Create an ephemeral auth key for CI"
+      description: "One-time, preauthorized, tagged key that expires after an hour"
       code: |
         const key = await api.create_auth_key({
           tailnet: "-",
           capabilities: {
             devices: {
-              create: {
-                reusable: false,
-                ephemeral: true,
-                preauthorized: true,
-                tags: ["tag:ci"]
-              }
+              create: { reusable: false, ephemeral: true, preauthorized: true, tags: ["tag:ci"] }
             }
           },
           expirySeconds: 3600,
           description: "CI pipeline key"
         });
         return { keyId: key.id, key: key.key };
+
+    - name: "Validate a policy change before applying it"
+      description: "Add a tag owner to the live policy and let Tailscale check it, tests included"
+      code: |
+        const policy = await api.get_acl({ tailnet: "-", Accept: "application/json" });
+        policy.tagOwners = Object.assign({}, policy.tagOwners, { "tag:ci": ["autogroup:admin"] });
+        const check = await api.validate_acl(Object.assign({ tailnet: "-" }, policy));
+        // Empty result: the policy parses and its tests pass. Apply it with
+        // set_acl and the same arguments, or keep comments with set_acl_hujson.
+        return check;
+
+    - name: "Find devices that need attention"
+      description: "Outdated clients and devices whose node key never expires"
+      code: |
+        const outdated = await api.list_devices({ tailnet: "-", updateAvailable: true });
+        const noExpiry = await api.list_devices({ tailnet: "-", keyExpiryDisabled: true });
+        return {
+          outdated: outdated.map(d => ({ name: d.name, version: d.clientVersion })),
+          keyExpiryDisabled: noExpiry.map(d => d.name)
+        };
