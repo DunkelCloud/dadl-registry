@@ -5,8 +5,12 @@
 # Live-verified 2026-07-20 against a real Billomat account: auth, JSON negotiation,
 # list/get (empty/single/many-item envelopes), sub-resource filters, status filters,
 # PDF retrieval, and a full create -> verify -> delete cycle for clients + contacts.
-# NOT yet exercised: document state actions (complete_*, cancel_*/uncancel_*, and
-# email_* which sends real mail) and a few filter enums (e.g. incomings status).
+# Live-verified 2026-12-11: the offer status actions (win_offer OPEN -> WON,
+# lose_offer OPEN -> LOST, clear_offer WON -> CLEARED, unclear_offer CLEARED -> WON)
+# and the health check.
+# NOT yet exercised: the other document state actions (complete_*,
+# cancel_*/uncancel_*, and email_* which sends real mail) and a few filter enums
+# (e.g. incomings status).
 #
 # Domain Notes for LLM consumers:
 # - BASE URL is account-specific: https://{billomatID}.billomat.net/api
@@ -40,6 +44,13 @@
 #   OPEN. Only DRAFT documents can be edited or deleted. invoice_number/offer_number
 #   is EMPTY until the document is completed. Further states: OPEN, OVERDUE, PAID,
 #   CANCELED (invoices); DRAFT, OPEN, WON, LOST, CANCELED, CLEARED (offers).
+# - OFFER STATUS ACTIONS: after the client answers an OPEN estimate, record the
+#   outcome with win_offer (accepted/ordered -> WON) or lose_offer (declined ->
+#   LOST). clear_offer marks it CLEARED (billed, "abgerechnet"); unclear_offer
+#   undoes that (back to WON). cancel_offer/uncancel_offer handle CANCELED. All are
+#   bodiless PUTs answered with HTTP 200 and an EMPTY body; read the resulting
+#   status with get_offer. An expired validity_date does not block them. There is
+#   no API action that moves WON or LOST back to OPEN.
 # - LINE ITEMS are separate resources (invoice-items, offer-items, ...) filtered by
 #   their parent id (?invoice_id=123). They can ALSO be embedded when creating a
 #   document by nesting them under the plural/singular item keys, e.g.
@@ -56,17 +67,18 @@
 #   e.g. order_by=date+DESC,invoice_number+ASC.
 # - DATES are YYYY-MM-DD; datetimes are ISO-8601 with offset. Money is decimal.
 # - SIDE EFFECTS: email_* sends a real e-mail to the client; complete_*/cancel_*
-#   change document state. delete_* is irreversible (removes items, PDFs, comments).
+#   and the offer status actions change document state. delete_* is irreversible
+#   (removes items, PDFs, comments).
 # - RATE LIMITS apply per plan (HTTP 429 when exceeded); this DADL retries on 429.
 
-spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 
 credits:
   - "Dunkel Cloud GmbH — maintainer"
 
 source_name: "Billomat REST API"
 source_url: "https://www.billomat.com/en/api/"
-date: "2026-07-20"
+date: "2026-12-11"
 
 # ── Shared YAML anchors (underscore-prefixed keys are ignored by ToolMesh) ──
 _anchors:
@@ -85,18 +97,18 @@ _anchors:
 backend:
   name: billomat
   type: rest
-  version: "1.0"
+  version: "1.1"
   # base_url intentionally omitted — each account has its own subdomain
   # (https://{billomatID}.billomat.net/api). Provide it via backends.yaml `url:`.
   description: "Billomat REST API — German cloud invoicing & accounting: invoices, estimates, credit notes, recurring invoices, delivery notes, order confirmations, dunning reminders, clients, contacts, articles, payments, expenses, taxes"
 
   coverage:
-    endpoints: 145
+    endpoints: 149
     total_endpoints: 250
-    percentage: 58
+    percentage: 60
     focus: "Billomat invoicing: invoices (items, payments, comments, tags), offers (estimates, quotes), credit notes, recurring invoices, clients (contacts), articles, taxes, units, suppliers, incoming invoices."
     missing: "article property values, client/supplier property values, inbox documents, activity feed, webhooks, templates CRUD (read-only here), settings write beyond read, letters, digital signature upload, postal mail (Pixelletter), encashment"
-    last_reviewed: "2026-07-20"
+    last_reviewed: "2026-12-11"
 
   setup:
     credential_steps:
@@ -136,6 +148,14 @@ backend:
     # plan-specific quota per 15 min, and is not modeled here. If you later need the
     # higher quota, those two extra credential-backed headers require a small ToolMesh
     # extension (the apikey auth type injects a single header today).
+
+  # Health check: GET /users/myself returns the user that owns the API key, so a
+  # 2xx with a user id proves reachability and a valid key in one small request.
+  # Inline form because the existing get_user tool needs an {id} path param.
+  # Billomat API keys carry no expiry, so there is no auth_expires_path.
+  health:
+    path: /users/myself
+    expect_path: "$.user.id"
 
   defaults:
     headers:
@@ -188,7 +208,7 @@ backend:
     list_invoices:
       filters: "client_id, contact_id, invoice_number, status (DRAFT/OPEN/OVERDUE/PAID/CANCELED, comma-OR), payment_type, from, to, label, intro, note, tags, article_id; group_by=client|status|day|week|month|year"
     create_offer:
-      status_flow: "estimates use statuses DRAFT/OPEN/WON/LOST/CANCELED/CLEARED"
+      status_flow: "estimates use statuses DRAFT/OPEN/WON/LOST/CANCELED/CLEARED; set the outcome with win_offer, lose_offer, clear_offer/unclear_offer, cancel_offer/uncancel_offer"
     create_client:
       strings: "all values are strings; *_type fields accept SETTINGS to inherit the account default"
 
@@ -1117,6 +1137,50 @@ backend:
       path: /offers/{id}/uncancel
       access: write
       description: "Undo the cancellation of an estimate"
+      params:
+        id: { type: string, in: path, required: true }
+      response:
+        result_path: "$"
+      pagination: none
+
+    win_offer:
+      method: PUT
+      path: /offers/{id}/win
+      access: write
+      description: "Mark an estimate as won: the client accepted or ordered it (status -> WON). No request body; check the new status with get_offer."
+      params:
+        id: { type: string, in: path, required: true }
+      response:
+        result_path: "$"
+      pagination: none
+
+    lose_offer:
+      method: PUT
+      path: /offers/{id}/lose
+      access: write
+      description: "Mark an estimate as lost: the client declined it or did not order (status -> LOST). No request body; check the new status with get_offer."
+      params:
+        id: { type: string, in: path, required: true }
+      response:
+        result_path: "$"
+      pagination: none
+
+    clear_offer:
+      method: PUT
+      path: /offers/{id}/clear
+      access: write
+      description: "Mark an estimate as cleared, i.e. billed: the accepted work has been invoiced (status -> CLEARED). No request body; undo with unclear_offer."
+      params:
+        id: { type: string, in: path, required: true }
+      response:
+        result_path: "$"
+      pagination: none
+
+    unclear_offer:
+      method: PUT
+      path: /offers/{id}/unclear
+      access: write
+      description: "Undo clear_offer: mark a CLEARED estimate as not billed (status -> WON). No request body; check the new status with get_offer."
       params:
         id: { type: string, in: path, required: true }
       response:
