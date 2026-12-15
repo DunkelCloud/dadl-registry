@@ -35,6 +35,12 @@
 #     [{"operator":"channel","operand":"general"},{"operator":"search","operand":"deploy"}]
 # - File uploads return a URL relative to the server (e.g. /user_uploads/1/4e/.../file.txt).
 #   To share, include the URL inside a message: `[caption](url)`.
+# - Downloading an upload needs the same credentials: the server accepts HTTP Basic auth on
+#   /user_uploads/... as on /api/v1. get_upload stores the file in the ToolMesh file broker and
+#   returns a broker URL, so the file can be handed to other tools (image-to-text, attachments)
+#   or shown to a model. An upload path has four parts: realm id, a two-character directory,
+#   a random key and the file name, as in a message's Markdown link
+#   /user_uploads/2/ab/Xy3kQ.../screenshot.png.
 # - Real-time updates use a register/long-poll/delete event queue pattern, NOT WebSockets.
 #   This is heavy and stateful — prefer polling get_messages for most agent use cases unless
 #   you specifically need event-driven flows.
@@ -54,14 +60,14 @@
 #   in particular, cross-realm and admin-only endpoints may behave differently. Generic
 #   bots are the most common; incoming/outgoing webhook bots have a narrower API surface.
 
-spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 
 credits:
   - "Dunkel Cloud GmbH"
 
 source_name: "Zulip REST API"
 source_url: "https://zulip.com/api/rest"
-date: "2026-05-28"
+date: "2026-12-15"
 
 backend:
   name: zulip
@@ -74,6 +80,10 @@ backend:
     type: basic
     username_credential: zulip_email
     password_credential: zulip_api_key
+
+  health:
+    tool: get_own_user
+    expect_path: "$.user_id"
 
   defaults:
     headers:
@@ -93,9 +103,9 @@ backend:
         retry_after_header: Retry-After
 
   coverage:
-    endpoints: 111
+    endpoints: 112
     total_endpoints: 165
-    percentage: 67
+    percentage: 68
     focus: "messages (send + get + get-one + update + delete + render + history + reactions + flags + flags-for-narrow + mark-as-read + read-receipts + typing + matches-narrow), channels/streams (list + get-by-id + get-id-by-name + update + archive + topics + subscribers + delete-topic + subscription-status + email-address), subscriptions (list + subscribe-or-create + unsubscribe + update-settings), users (list + get + by-email + own + create + update + deactivate + reactivate + presence + status + regenerate-own-api-key + update-own-settings), user groups (list + create + update + deactivate + members + subgroups), personal preferences (mute/unmute user, topic visibility policy follow/mute/unmute, alert words CRUD), drafts (CRUD), saved snippets (CRUD), scheduled messages (CRUD), real-time events (register + get + delete), invitations (send + list + resend + revoke + multi-use), attachments (list + delete), files (upload + custom emoji upload), org admin (update_realm + user_settings_defaults + linkifiers full CRUD + reorder + custom profile fields full CRUD + reorder + code playgrounds + realm domains + default streams + bot CRUD + regenerate bot api key), server/realm (server settings + linkifiers list + custom emoji list + deactivate)"
     missing: "OAuth/SAML/external auth flows, mobile push device registration (APNS/FCM tokens), email confirmation flows, password reset flows, video call provider connection setup (the realm setting is covered, the per-call plumbing isn't), navigation views, message reminders (3 endpoints), realm export/import requests, SCIM provisioning, in-app hotspots & tutorial step tracking, BotConfig per-bot key-value storage (3 endpoints), some dev-only endpoints, billing/plan management"
     last_reviewed: "2026-05-28"
@@ -1173,6 +1183,25 @@ backend:
         file: { type: file_url, in: body, required: true, description: "URL of the file to upload" }
       max_body_size: 25MB
 
+    get_upload:
+      method: GET
+      path: /user_uploads/{realm_id}/{dir}/{key}/{filename}
+      access: read
+      description: >
+        Download a file uploaded to Zulip (an image pasted into a message, an attachment) into
+        the ToolMesh file broker and return its broker URL, which other tools accept as a file
+        input and which can be shown to a model. Take the four parts from the upload's link in
+        the message, /user_uploads/<realm_id>/<dir>/<key>/<filename>: for
+        /user_uploads/2/ab/Xy3kQpL9/screenshot.png pass realm_id "2", dir "ab", key "Xy3kQpL9",
+        filename "screenshot.png". Needs the same credentials as the API.
+      params:
+        realm_id: { type: string, in: path, required: true, description: "First part of the upload path: the realm id, e.g. 2" }
+        dir: { type: string, in: path, required: true, description: "Second part: a two-character directory, e.g. ab" }
+        key: { type: string, in: path, required: true, description: "Third part: the random key" }
+        filename: { type: string, in: path, required: true, description: "Fourth part: the file name, as in the link" }
+      response:
+        type: file_url
+
     get_attachments:
       method: GET
       path: /api/v1/attachments
@@ -1544,6 +1573,7 @@ backend:
   composites:
 
     send_channel_message:
+      access: write
       description: >
         Convenience wrapper around send_message for the common case of posting to a channel topic.
         Pass channel_name OR stream_id (one is required) plus topic and content.
@@ -1571,6 +1601,7 @@ backend:
         });
 
     search_messages:
+      access: read
       description: >
         Search for messages by free-text query, optionally within a channel and/or topic.
         Returns up to `limit` matching messages, newest first. Wraps get_messages with a
@@ -1597,6 +1628,7 @@ backend:
         return r;
 
     get_recent_in_topic:
+      access: read
       description: >
         Get the N most recent messages in a specific channel + topic. Convenience wrapper around
         get_messages with a channel+topic narrow anchored at 'newest'.
@@ -1619,6 +1651,7 @@ backend:
         return r;
 
     mark_all_in_channel_read:
+      access: write
       description: "Mark every unread message in a channel as read (preferred replacement for mark_stream_as_read)."
       params:
         channel: { type: string, description: "Channel name (or pass stream_id)" }
@@ -1646,6 +1679,7 @@ backend:
         });
 
     search_users:
+      access: read
       description: >
         Find users by a prefix match on full_name or email (Zulip has no dedicated user-search
         endpoint, so this fetches the org user list and filters client-side). Bots and inactive
@@ -1681,6 +1715,7 @@ backend:
         return filtered;
 
     daily_summary:
+      access: read
       description: >
         Build a digest of unread message activity for the authenticated user — total unread count,
         breakdown by channel, top topics, and DM senders. Uses get_messages with an is:unread
