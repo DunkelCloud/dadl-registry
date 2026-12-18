@@ -8,9 +8,17 @@
 # Live-verified 2026-12-11: the offer status actions (win_offer OPEN -> WON,
 # lose_offer OPEN -> LOST, clear_offer WON -> CLEARED, unclear_offer CLEARED -> WON)
 # and the health check.
-# NOT yet exercised: the other document state actions (complete_*,
-# cancel_*/uncancel_*, and email_* which sends real mail) and a few filter enums
-# (e.g. incomings status).
+# NOT yet exercised: the other document state actions (cancel_*/uncancel_*,
+# complete_* and email_* beyond invoices) and a few filter enums (e.g. incomings
+# status).
+# Live-verified 2026-12-18: validate_e_invoice on drafts (valid -> empty array;
+# address mismatch -> HTTP 400); update_invoice with supply_date_start/_end;
+# complete_invoice with { complete: {} }; get_e_invoice_zugferd on a completed
+# invoice (PDF/A-3B with embedded xrechnung.xml, XRechnung 3.0 / EN 16931; a
+# second call returns the stored file; get_invoice_pdf stays the plain PDF);
+# email_invoice afterwards attached the ZUGFeRD PDF, not the plain PDF;
+# get_e_invoice_xml on a completed invoice (type "e-invoice", CII XML, stored;
+# a ZUGFeRD generated before stays the document e-mails carry).
 #
 # Domain Notes for LLM consumers:
 # - BASE URL is account-specific: https://{billomatID}.billomat.net/api
@@ -59,6 +67,28 @@
 #   mark_invoice_as_paid:1 to also flip the invoice to PAID.
 # - PDF: get_*_pdf returns {"pdf":{"base64file","filename","mimetype","filesize"}}.
 #   Decode base64file to obtain the PDF. (The raw ?format=pdf stream is not modeled.)
+# - E-INVOICES (EN 16931). complete_invoice renders a plain PDF only, even with a
+#   template set to PDF/A-3b. The e-invoice is a separate document built from a
+#   completed invoice: get_e_invoice_zugferd (PDF with embedded CII XML, for all
+#   recipients) or get_e_invoice_xml (CII XML only, e.g. for public authorities).
+#   The first call generates and STORES the document; it never changes afterwards,
+#   and from then on Billomat attaches it instead of the plain PDF when the invoice
+#   is sent (a stored ZUGFeRD PDF takes precedence over the XML). Both return
+#   {element_id, type, filename, url}; url is a signed download link valid for
+#   20 minutes (call again for a fresh one). Pass it to a
+#   file-reading tool to inspect the document: the ZUGFeRD PDF is PDF/A-3 and
+#   embeds the CII XML as "xrechnung.xml" (not "factur-x.xml"); amounts in the
+#   XML carry no trailing zeros ("35.7"). Run validate_e_invoice BEFORE
+#   complete_invoice: it also works on drafts and stores nothing; it answers 400
+#   when the invoice's address snapshot differs from the client's or contact's
+#   current address. A completed invoice cannot be edited, so a gap found after
+#   completion means cancelling it.
+#   ZUGFeRD needs the invoice PDF in PDF/A (template with PDF/A-3b) and fails with
+#   400 otherwise; 403 means e-invoicing is not enabled for the account.
+# - SERVICE DATE. supply_date and supply_date_type are deprecated and no longer
+#   processed. Set the delivery/service date with supply_date_start (single date)
+#   plus optional supply_date_end (period, not before the start). Without them the
+#   e-invoice carries the invoice date as service date.
 # - PAGINATION: page + per_page (default 100, max 1000). No has_more flag —
 #   keep requesting the next page until one returns fewer than per_page rows.
 # - FILTERING/SORTING: list endpoints take resource-specific filters (e.g.
@@ -78,7 +108,7 @@ credits:
 
 source_name: "Billomat REST API"
 source_url: "https://www.billomat.com/en/api/"
-date: "2026-12-11"
+date: "2026-12-18"
 
 # ── Shared YAML anchors (underscore-prefixed keys are ignored by ToolMesh) ──
 _anchors:
@@ -97,18 +127,18 @@ _anchors:
 backend:
   name: billomat
   type: rest
-  version: "1.1"
+  version: "1.2"
   # base_url intentionally omitted — each account has its own subdomain
   # (https://{billomatID}.billomat.net/api). Provide it via backends.yaml `url:`.
   description: "Billomat REST API — German cloud invoicing & accounting: invoices, estimates, credit notes, recurring invoices, delivery notes, order confirmations, dunning reminders, clients, contacts, articles, payments, expenses, taxes"
 
   coverage:
-    endpoints: 149
+    endpoints: 152
     total_endpoints: 250
-    percentage: 60
+    percentage: 61
     focus: "Billomat invoicing: invoices (items, payments, comments, tags), offers (estimates, quotes), credit notes, recurring invoices, clients (contacts), articles, taxes, units, suppliers, incoming invoices."
-    missing: "article property values, client/supplier property values, inbox documents, activity feed, webhooks, templates CRUD (read-only here), settings write beyond read, letters, digital signature upload, postal mail (Pixelletter), encashment"
-    last_reviewed: "2026-12-11"
+    missing: "article property values, client/supplier property values, inbox documents, activity feed, webhooks, templates CRUD (read-only here), settings write beyond read, letters, digital signature upload, postal mail (Pixelletter), encashment, e-invoice validation of recurring invoices, e-credit notes"
+    last_reviewed: "2026-12-18"
 
   setup:
     credential_steps:
@@ -193,8 +223,15 @@ backend:
       embed_items: "embed line items via invoice: { 'invoice-items': { 'invoice-item': [ {unit_price, quantity, title} ] } }"
       net_gross: "net_gross is NET or GROSS; prices follow that basis"
     complete_invoice:
-      effect: "DRAFT -> OPEN, assigns the final invoice number and renders the PDF"
-      body: "optional { complete: { template_id } } to pick a PDF template"
+      effect: "DRAFT -> OPEN, assigns the final invoice number and renders a plain PDF (no e-invoice)"
+      body: "pass { complete: {} } at least; optional { complete: { template_id } } to pick a PDF template"
+      e_invoice: "validate_e_invoice before, get_e_invoice_zugferd or get_e_invoice_xml after completion"
+    validate_e_invoice:
+      findings: "valid -> empty array; HTTP 422 lists each finding with field, type, value, business_rule (e.g. BR-DE-15) and business_term (e.g. BT-10); HTTP 400 reports a precondition such as an address snapshot that differs from the client"
+      draft: "works on DRAFT invoices and stores nothing"
+    get_e_invoice_zugferd:
+      side_effect: "first call generates and stores the e-invoice; later e-mails attach it instead of the plain PDF"
+      download: "url is a signed link valid for 20 minutes; call again for a fresh one"
     create_invoice_payment:
       constraint: "invoice must be OPEN or OVERDUE"
       close_invoice: "set mark_invoice_as_paid:1 to also move the invoice to PAID"
@@ -513,21 +550,31 @@ backend:
       description: >
         Create an invoice (always DRAFT). Line items may be embedded. Call
         complete_invoice afterwards to assign a number and render the PDF.
+        Set the service date with supply_date_start (and supply_date_end for a
+        period); supply_date and supply_date_type are deprecated and ignored.
       params:
         invoice:
           type: object
           in: body
           required: true
           description: >
-            Invoice object. Fields: client_id (required), contact_id, address,
-            number_pre, number, number_length, date (default today), supply_date,
-            supply_date_type (SUPPLY_DATE/DELIVERY_DATE/SUPPLY_TEXT/DELIVERY_TEXT),
-            due_date, discount_rate, discount_date, title, label, intro, note,
-            reduction (e.g. "10" or "10%"), currency_code, net_gross (NET/GROSS),
-            quote, payment_types, offer_id, confirmation_id, recurring_id,
-            free_text_id, template_id. Embed items via
+            Invoice object. Fields: client_id (required), contact_id,
+            client_delivery_address_id, number_pre, number, number_length, date
+            (default today), supply_date_start (YYYY-MM-DD, service or delivery
+            date), supply_date_end (YYYY-MM-DD, end of a service period, only
+            with supply_date_start and not before it), due_days, due_date,
+            discount_rate, discount_days, discount_date, title, label, intro,
+            note, reduction (e.g. "10" or "10%"), currency_code, net_gross
+            (NET/GROSS), quote, payment_types, bank_iban, bank_swift,
+            bank_account_owner, bank_name (bank account differing from the
+            account settings, printed on the PDF and the e-invoice),
+            facturx_reference (buyer's order reference for e-invoices, max 32),
+            project_reference, contract_reference, invoice_id (corrected invoice
+            for a correction invoice), offer_id, confirmation_id, recurring_id,
+            free_text_id, template_id. Deprecated and ignored: address,
+            supply_date, supply_date_type. Embed items via
             "invoice-items": { "invoice-item": [ { unit_price, quantity, title,
-            description, unit, article_id, tax_name, tax_rate } ] }.
+            description, unit, article_id, tax_id, tax_name, tax_rate } ] }.
       response:
         result_path: "$.invoice"
       pagination: none
@@ -545,9 +592,11 @@ backend:
           required: true
           description: >
             Invoice object with fields to change (same schema as create_invoice):
-            client_id, contact_id, address, date, supply_date, due_date, title,
-            label, intro, note, reduction, currency_code, net_gross, payment_types,
-            template_id, ...
+            client_id, contact_id, address (the invoice's own address snapshot;
+            documented as deprecated on create), date, supply_date_start,
+            supply_date_end, due_date, title, label, intro, note, reduction,
+            currency_code, net_gross, payment_types, facturx_reference,
+            project_reference, contract_reference, template_id, ...
       response:
         result_path: "$.invoice"
       pagination: none
@@ -567,13 +616,18 @@ backend:
       access: write
       description: >
         Complete a DRAFT invoice: assigns the final invoice number, renders the
-        PDF and moves the status to OPEN (or OVERDUE/PAID). Optional template_id.
+        PDF and moves the status to OPEN (or OVERDUE/PAID). Irreversible: the
+        invoice cannot be edited afterwards. Always pass complete, at least
+        { complete: {} }; without a body the API answers 400 and the invoice
+        stays DRAFT. The PDF rendered here is a plain PDF even when the
+        template is set to PDF/A-3b: for an e-invoice run validate_e_invoice
+        first and call get_e_invoice_zugferd or get_e_invoice_xml afterwards.
       params:
         id: { type: string, in: path, required: true }
         complete:
           type: object
           in: body
-          description: "Optional { template_id } to select the PDF template"
+          description: "{} or { template_id } to select the PDF template (default: the invoice's template or the account default)"
       response:
         result_path: "$"
       pagination: none
@@ -584,7 +638,10 @@ backend:
       access: write
       description: >
         Send the invoice to the client by e-mail. SIDE EFFECT: sends a real
-        e-mail. recipients must contain at least one of to/cc/bcc.
+        e-mail. recipients must contain at least one of to/cc/bcc. Once an
+        e-invoice was generated for the invoice (get_e_invoice_zugferd or
+        get_e_invoice_xml, or in the web app), it is attached instead of the
+        plain PDF; generate it BEFORE sending.
       params:
         id: { type: string, in: path, required: true }
         email:
@@ -630,10 +687,76 @@ backend:
       description: >
         Get the invoice PDF metadata and content. Returns { base64file, filename,
         mimetype, filesize } — decode base64file to obtain the PDF bytes.
+        This is the plain PDF rendered at completion; for the e-invoice use
+        get_e_invoice_zugferd or get_e_invoice_xml.
       params:
         id: { type: string, in: path, required: true }
       response:
         result_path: "$.pdf"
+      pagination: none
+
+    # ══════════════════════════════════════════════════════════════════
+    # E-invoices (EN 16931: CII XML and ZUGFeRD PDF)
+    # ══════════════════════════════════════════════════════════════════
+    validate_e_invoice:
+      method: GET
+      path: /v2/e-invoice/{id}/validate
+      access: read
+      description: >
+        Check whether a valid EN 16931 e-invoice can be built from an invoice.
+        Works on DRAFT invoices too, so run it before complete_invoice; nothing
+        is generated or stored. Success returns an empty array and means the
+        invoice is valid. When it is not, the call fails: HTTP 422 lists every
+        finding with field, type (e.g. missing, invalid), value, business_rule
+        (e.g. BR-DE-15) and business_term (e.g. BT-10); HTTP 400 reports a
+        precondition, e.g. "Invoices address differs from the current address
+        of the client or contact" (the invoice's address snapshot must match the
+        client or contact). The PDF template is not checked: ZUGFeRD
+        additionally needs a template that renders PDF/A-3b.
+      params:
+        id: { type: string, in: path, required: true, description: "Invoice ID" }
+      response:
+        result_path: "$"
+      pagination: none
+
+    get_e_invoice_zugferd:
+      method: GET
+      path: /e-invoice/{id}/zugferd
+      access: write
+      description: >
+        Get the ZUGFeRD e-invoice of a completed invoice: its PDF with the CII
+        XML (EN 16931, XRechnung profile) embedded as "xrechnung.xml", accepted
+        by all recipients. The FIRST call generates and stores the document (it
+        never changes afterwards, and e-mails of this invoice then carry it
+        instead of the plain PDF); later calls return the stored one. Returns
+        { element_id, type: "zugferd", filename, url }: url is a signed
+        download link valid for 20 minutes, call again for a fresh one.
+        Errors: 400 when the invoice is a DRAFT, has no PDF or its PDF is not
+        PDF/A; 403 when e-invoicing is not enabled for the account; 422 with
+        the validation findings when no valid e-invoice can be built.
+      params:
+        id: { type: string, in: path, required: true, description: "Invoice ID" }
+      response:
+        result_path: "$.e-invoice"
+      pagination: none
+
+    get_e_invoice_xml:
+      method: GET
+      path: /e-invoice/{id}/xml
+      access: write
+      description: >
+        Get the e-invoice of a completed invoice as CII XML only (EN 16931,
+        e.g. for public authorities that want XML). The FIRST call generates
+        and stores the document (it never changes afterwards, and e-mails of
+        this invoice then carry it, unless a ZUGFeRD PDF was generated as
+        well, which takes precedence); later calls return the stored one.
+        Returns { element_id, type: "e-invoice", filename, url }: url is a
+        signed download link valid for 20 minutes. Errors as for
+        get_e_invoice_zugferd, except that no PDF/A is needed.
+      params:
+        id: { type: string, in: path, required: true, description: "Invoice ID" }
+      response:
+        result_path: "$.e-invoice"
       pagination: none
 
     # ══════════════════════════════════════════════════════════════════
@@ -677,7 +800,10 @@ backend:
           description: >
             Invoice item object. Fields: invoice_id (required), article_id, unit,
             unit_price (required), quantity (required), title, description,
-            tax_name, tax_rate, reduction, position (sort order), optional (1/0).
+            tax_id (ID of a tax rate from list_taxes; takes over its name and
+            rate and supplies the VAT category and exemption reason of the
+            e-invoice), tax_name, tax_rate, reduction, position (sort order),
+            optional (1/0).
       response:
         result_path: "$.invoice-item"
       pagination: none
@@ -693,7 +819,7 @@ backend:
           type: object
           in: body
           required: true
-          description: "Item fields to change: unit, unit_price, quantity, title, description, tax_name, tax_rate, reduction, position."
+          description: "Item fields to change: unit, unit_price, quantity, title, description, tax_id, tax_name, tax_rate, reduction, position."
       response:
         result_path: "$.invoice-item"
       pagination: none
@@ -2448,12 +2574,25 @@ backend:
             }
           }
         });
-        await api.complete_invoice({ id: invoice.id });
+        await api.complete_invoice({ id: invoice.id, complete: {} });
         await api.email_invoice({
           id: invoice.id,
           email: { recipients: { to: "billing@acme.example" }, subject: "Your invoice" }
         });
         return await api.get_invoice({ id: invoice.id });
+
+    - name: "Complete a draft as ZUGFeRD e-invoice"
+      description: "Validate the draft, complete it, then generate the ZUGFeRD PDF before sending"
+      code: |
+        const id = "12345";
+        await api.update_invoice({
+          id,
+          invoice: { supply_date_start: "2026-11-01", supply_date_end: "2026-11-30" }
+        });
+        await api.validate_e_invoice({ id });   // fails with the findings if not valid
+        await api.complete_invoice({ id, complete: {} });
+        const zugferd = await api.get_e_invoice_zugferd({ id });
+        return { filename: zugferd.filename, url: zugferd.url };   // url valid 20 min
 
     - name: "Book a payment and mark the invoice paid"
       description: "Register a bank transfer against an open invoice and close it"
