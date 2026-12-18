@@ -1,0 +1,2841 @@
+# paperless-ngx.dadl -- Paperless-ngx REST API for ToolMesh
+# Paperless-ngx is a self-hosted, open-source document management system
+# (GPL-3.0). It takes in scans, PDFs, office files and e-mail attachments,
+# runs OCR, stores an archive PDF next to the original and makes everything
+# full-text searchable. Documents carry a correspondent, a document type, a
+# storage path, tags, custom fields and notes; rules, a trained classifier,
+# workflows and mail rules assign them automatically.
+#
+# Domain Notes for LLM consumers:
+# - AUTH: per-user API token, sent as "Authorization: Token <token>" (the
+#   prefix is "Token", not "Bearer"). Create it in the web UI under My
+#   Profile (user menu) with the circular-arrow button, or in the Django
+#   admin. Tokens never expire and have no scopes: the token acts with the
+#   global permissions and object permissions of its user. Basic auth also
+#   works but is not used here.
+# - BASE URL: the instance origin including any sub path the server is
+#   served under (https://paperless.example.com or
+#   https://example.com/paperless), without /api. Every path ends with a
+#   slash: Django answers a POST without it with an error instead of a
+#   redirect.
+# - API VERSION: Paperless versions its API through the Accept header. This
+#   file pins "Accept: application/json; version=10" (Paperless-ngx 3.0 or
+#   later; written against 3.5.1). A server that does not know version 10
+#   answers every call with 406 Not Acceptable. Version 10 paginates the
+#   task list, uses task_type/trigger_source on tasks, returns created as a
+#   date (YYYY-MM-DD) and moved the PDF operations (merge, rotate, edit PDF,
+#   delete, reprocess, remove password) from bulk_edit to own endpoints.
+# - PAGING: list endpoints return {count, next, previous, results} with 25
+#   items per page by default. Pass page (1-based) and page_size; continue
+#   while next is not null. A page past the end answers 404 "Invalid page".
+#   ToolMesh does not page automatically here (behavior: expose).
+# - IDS: everything is addressed by integer id. Documents reference
+#   correspondent, document_type, storage_path, owner and tags by id only;
+#   resolve names with the list_* tools of those objects. Names are unique
+#   per owner.
+# - ASYNCHRONOUS WORK: upload_document only queues the file and returns the
+#   Celery task UUID as a plain string. list_tasks with task_id=<uuid> shows
+#   status (pending, started, success, failure, revoked) and, on success,
+#   related_document_ids / result_data.document_id. A duplicate upload fails
+#   with result_data.duplicate_of. All bulk and PDF operations also queue a
+#   task and return {result: "OK", task_id}; the change is visible only
+#   after the task has run (seconds, minutes for OCR).
+# - DOCUMENT FIELDS: content is the OCR/extracted text (can be very long;
+#   list tools here default to truncate_content=true, 550 characters).
+#   created is a date, added and modified are datetimes. archive_serial_number
+#   (ASN) is a unique integer a user may assign; get_next_asn proposes the
+#   next free one. custom_fields is a list of {field: <id>, value}.
+# - UPDATE SEMANTICS: updates here use PATCH, so omitted fields stay as
+#   they are. But a list that is sent replaces the whole list: tags on a
+#   document (send all tag ids), custom_fields on a document (send every
+#   field that should stay), filter_rules of a saved view, triggers and
+#   actions of a workflow. To add or remove single tags or custom fields on
+#   many documents use edit_documents_bulk. null clears a reference
+#   (correspondent: null).
+# - TAG HIERARCHY: tags nest through parent. Assigning a child tag also
+#   assigns its ancestors; removing a tag removes its descendants from the
+#   document. update_document replaces the tag set, so a list that keeps a
+#   child but leaves out its parent removes both (verified live: tags [child]
+#   on a document with parent and child gives an empty list). Deleting a tag
+#   deletes its child tags too. Tags flagged
+#   is_inbox_tag are added to every new document; remove_inbox_tags=true on
+#   update_document drops them ("processed").
+# - MATCHING: correspondents, document types, storage paths and tags carry
+#   automatic assignment rules. matching_algorithm: 0 none, 1 any word
+#   (default), 2 all words, 3 exact match, 4 regular expression, 5 fuzzy
+#   word, 6 automatic (the classifier learns from documents already
+#   assigned). match holds the words or pattern; is_insensitive ignores case.
+# - SEARCH: list_documents filters the database (Django filter syntax,
+#   comma-separated id lists in one string: tags__id__all="3,7").
+#   search_documents uses the full-text index (Tantivy) and ranks by
+#   relevance; it takes exactly one of query, text, title_search or
+#   more_like_id (text or title_search may be combined with query).
+#   Advanced query syntax: AND, OR, NOT in capitals (a leading "-" does NOT
+#   exclude), quotes for phrases, * and ? wildcards, fields title:,
+#   content:, correspondent:, type:, path:, tag: (tag:a,b = both),
+#   original_filename:, asn:[50 to 150], page_count:, num_notes:,
+#   checksum:, created:/added:/modified: with 2024, 2024-03, 2024-03-04,
+#   yesterday, "previous month", [2005 to 2009], [-1 week to now];
+#   notes.note:, notes.user:, custom_fields.name:, custom_fields.value:,
+#   barcodes.value:. search_objects searches names of all object kinds.
+# - PERMISSIONS: objects have an owner (null = everybody may see it) and
+#   object permissions set_permissions = {view: {users: [ids], groups:
+#   [ids]}, change: {users: [...], groups: [...]}}. Only the owner or a
+#   superuser may change owner or permissions. full_perms=true returns the
+#   full permissions object instead of user_can_change. Global permissions
+#   are Django codenames such as view_document, add_document,
+#   change_document, delete_document, view_tag, change_workflow.
+# - TRASH: deleting a document moves it to the trash; the server empties
+#   it after PAPERLESS_EMPTY_TRASH_DELAY days (default 30). restore_trash
+#   brings documents back, empty_trash deletes them for good.
+# - VERSIONS (3.x): a document can hold several file versions. Metadata
+#   (title, tags, ...) belongs to the root document; file, content,
+#   checksums and page count to the newest version unless version=<id> is
+#   passed. upload_document_version adds a version, merge_documents_as_versions
+#   turns documents into versions of one root.
+# - OPTIONAL SERVER FEATURES: get_document_ai_suggestions and ask_documents
+#   need the AI features enabled (400 "AI is required for this feature");
+#   get_document_history needs the audit log (400 "Audit log is disabled");
+#   email_documents needs SMTP settings. get_ui_settings shows which are on.
+# - WORKFLOW PARTS: triggers and actions are objects of their own, linked to
+#   workflows. delete_workflow leaves them behind unattached; every
+#   update_workflow deletes all unattached triggers and actions (also ones
+#   just made with create_workflow_trigger/_action and not linked yet).
+# - SHARE LINKS: a share link makes one document downloadable without
+#   login at <instance>/share/<slug> until expiration (null = never). A
+#   share link bundle packs several documents into one ZIP behind one link,
+#   built in the background (status pending, processing, ready, failed).
+# - BINARY RESPONSES: downloads, previews, thumbnails (WebP) and bulk ZIP
+#   downloads come back as ToolMesh file broker URLs, not as bytes.
+# - ERRORS: {"detail": "..."} for 401/403/404, field-keyed objects for 400
+#   validation errors ({"title": ["This field may not be blank."]}), plain
+#   text for some checks ("Insufficient permissions"). 403 also means the
+#   user lacks the global or object permission.
+# - SECRETS: get_profile and update_profile mask the API token (both answers
+#   carry it in clear otherwise); workflow action webhook headers and PDF
+#   passwords are masked in every workflow tool's answer. Mail account
+#   passwords, user passwords and the AI/OCR API keys in the server
+#   configuration come back as "**********" from the server itself; sending
+#   that placeholder back keeps the stored value.
+# - NOT COVERED on purpose: password sign-in (/api/token/, /api/auth/),
+#   token regeneration (it would revoke the token this backend uses),
+#   two-factor (TOTP) setup, social account links, mail OAuth callbacks,
+#   writing the web UI settings, the OpenAPI schema views, the websocket
+#   status feed, PUT variants (PATCH covers them) and the deprecated
+#   per-document e-mail endpoint (email_documents replaces it).
+# - Written against Paperless-ngx 3.5.1 source and API documentation and
+#   verified against a live Paperless-ngx 3.5.1 instance (2026-12) with
+#   throwaway objects. Not exercised live: remove_document_password (needs
+#   an encrypted PDF), email_documents and ask_documents /
+#   get_document_ai_suggestions (mail and AI were off; the 400 answers
+#   match the descriptions), merge_documents_as_versions, run_task,
+#   process_mail_account, test_mail_account and delete_processed_mails.
+
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+
+requires:
+  features: [redact]
+
+credits:
+  - "Dunkel Cloud GmbH -- maintainer"
+
+source_name: "Paperless-ngx REST API"
+source_url: "https://docs.paperless-ngx.com/api/"
+date: "2026-12-08"
+
+_anchors:
+  page: &p_page { type: integer, in: query, description: "Page number, 1-based" }
+  page_size: &p_page_size { type: integer, in: query, description: "Results per page, default 25" }
+  full_perms: &p_full_perms { type: boolean, in: query, description: "true = full permissions object instead of user_can_change" }
+  id: &p_id { type: integer, in: path, required: true, description: "Object id" }
+  document_id: &p_document_id { type: integer, in: path, required: true, description: "Document id" }
+  owner: &p_owner { type: integer, in: body, description: "Owner user id; null = no owner (visible to everybody)" }
+  set_permissions: &p_set_permissions { type: object, in: body, description: "{view: {users: [ids], groups: [ids]}, change: {users: [ids], groups: [ids]}}" }
+  name_icontains: &p_name_icontains { type: string, in: query, description: "Name contains (case-insensitive)" }
+  name_iexact: &p_name_iexact { type: string, in: query, description: "Name equals (case-insensitive)" }
+  name_istartswith: &p_name_istartswith { type: string, in: query, description: "Name starts with (case-insensitive)" }
+  id_in: &p_id_in { type: string, in: query, description: "Comma-separated ids, e.g. '1,5,9'" }
+  match: &p_match { type: string, in: body, description: "Words or pattern for automatic matching" }
+  matching_algorithm: &p_matching_algorithm { type: integer, in: body, description: "0 none, 1 any, 2 all, 3 exact, 4 regex, 5 fuzzy, 6 auto" }
+  is_insensitive: &p_is_insensitive { type: boolean, in: body, description: "Case-insensitive matching (default true)" }
+  documents_list: &p_documents_list { type: array, in: body, required: true, description: "Document ids" }
+  documents_select: &p_documents_select { type: array, in: body, description: "Document ids (required unless all=true)" }
+  select_all: &p_select_all { type: boolean, in: body, description: "true = act on every document matching filters" }
+  select_filters: &p_select_filters { type: object, in: body, description: "list_documents filter params as an object, used with all=true" }
+  excluded_documents: &p_excluded_documents { type: array, in: body, description: "Document ids to leave out, only with all=true" }
+  source_mode: &p_source_mode { type: string, in: body, description: "latest_version (default) or explicit_selection" }
+
+backend:
+  name: paperless-ngx
+  type: rest
+  version: "1.0"
+  # base_url intentionally omitted -- Paperless-ngx is self-hosted; the
+  # backends.yaml url supplies the instance origin (see setup.notes).
+  description: "Paperless-ngx (self-hosted document management with OCR): documents (full-text search, filters, upload, download, versions, notes, bulk edit, merge, rotate, PDF editing), tags, correspondents, document types, storage paths, custom fields, saved views, workflows, mail accounts and rules, share links, trash, background tasks, users and groups, statistics and system status."
+
+  auth:
+    type: bearer
+    credential: paperless_ngx_token
+    inject_into: header
+    header_name: Authorization
+    prefix: "Token "
+
+  # GET /api/profile/ is small, has no side effects and answers 401 for a
+  # missing or revoked token. Paperless tokens do not expire, so there is no
+  # auth_expires_path. The raw response carries the token itself
+  # (auth_token); the check reads only has_usable_password, and the
+  # get_profile tool masks the token.
+  health:
+    tool: get_profile
+    expect_path: "$.has_usable_password"
+
+  defaults:
+    headers:
+      Accept: "application/json; version=10"
+    # List endpoints share Django REST framework page-number paging. The LLM
+    # pages itself (behavior expose): the list tools declare page and
+    # page_size, the response carries count and next (null on the last
+    # page). Detail and action endpoints ignore this block.
+    pagination:
+      strategy: page
+      request:
+        page_param: page
+        limit_param: page_size
+        limit_default: 25
+      behavior: expose
+      max_pages: 20
+    errors:
+      format: json
+      message_path: "$.detail"
+      retry_on: [429, 502, 503, 504]
+      terminal: [400, 401, 403, 404, 405, 406, 409, 413, 415]
+      retry_strategy:
+        max_retries: 3
+        backoff: exponential
+        initial_delay: 1s
+
+  tools:
+
+    # =========================================================================
+    # Documents -- list, search, read
+    # =========================================================================
+
+    list_documents:
+      method: GET
+      path: /api/documents/
+      access: read
+      description: >
+        List documents with database filters, newest created first. Returns
+        {count, next, previous, results}; page with page (1-based) while next
+        is not null, page_size default 25. truncate_content defaults to true
+        here (content cut to 550 characters; get_document has the full text);
+        fields='id,title,tags' returns only those fields. Each document: id,
+        title, content, created (date YYYY-MM-DD), added and modified
+        (datetimes), correspondent, document_type, storage_path, owner (ids or
+        null), tags (id list), archive_serial_number, original_file_name,
+        archived_file_name, mime_type, page_count, notes, custom_fields
+        [{field, value}], versions, user_can_change. Names are not included:
+        resolve ids with list_tags, list_correspondents, list_document_types,
+        list_storage_paths, list_custom_fields. All filters are optional and
+        combine with AND. Id filters take comma-separated ids in ONE string:
+        tags__id__all='3,7' (has all), tags__id__in (has any), tags__id__none
+        (has none); the same __in/__none forms exist for correspondent,
+        document_type, storage_path, owner and custom_fields (custom_fields
+        also __all). *__isnull=true = not set. is_in_inbox=true = carries an
+        inbox tag; is_tagged=false = no tags at all. Dates: created__gte /
+        created__lte (inclusive, YYYY-MM-DD), created__year, created__month,
+        added__date__gte / added__date__lte, modified__date__gte /
+        modified__date__lte. Text: title__icontains, content__icontains (slow
+        on large archives, prefer search_documents), original_filename__icontains,
+        mime_type (substring, e.g. 'pdf'). custom_field_query is a JSON
+        string: [field, operator, value] with field name or id, operators
+        exact, in, isnull, exists, icontains, istartswith, iendswith, gt,
+        gte, lt, lte, range, contains (document links); combine with
+        ["AND", [q1, q2]], ["OR", [...]], ["NOT", q]; dates also accept
+        'today', 'in 30 days', '1 month ago'. Example:
+        '["due", "range", ["2026-01-01", "2026-03-31"]]'. ordering: id,
+        title, created, added, modified, archive_serial_number,
+        correspondent__name, document_type__name, storage_path__name,
+        num_notes, owner, page_count, custom_field_<id>; prefix '-' for
+        descending (default -created). include_selection_data=true adds
+        selection_data with document counts per tag, correspondent, type,
+        storage path and custom field for the whole filtered set.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query, description: "Sort field, '-' prefix for descending" }
+        fields: { type: string, in: query, description: "Comma-separated fields to return" }
+        truncate_content: { type: boolean, in: query, default: true, description: "Cut content to 550 characters" }
+        full_perms: *p_full_perms
+        include_selection_data: { type: boolean, in: query, description: "Add per-object document counts" }
+        id__in: *p_id_in
+        title__icontains: { type: string, in: query }
+        title__istartswith: { type: string, in: query }
+        title__iexact: { type: string, in: query }
+        content__icontains: { type: string, in: query }
+        original_filename__icontains: { type: string, in: query }
+        checksum__iexact: { type: string, in: query, description: "Checksum of the original file (hex)" }
+        mime_type: { type: string, in: query, description: "MIME type contains, e.g. 'pdf' or 'image/'" }
+        archive_serial_number: { type: integer, in: query }
+        archive_serial_number__gt: { type: integer, in: query }
+        archive_serial_number__lt: { type: integer, in: query }
+        archive_serial_number__isnull: { type: boolean, in: query }
+        created__gte: { type: string, in: query, description: "YYYY-MM-DD, inclusive" }
+        created__lte: { type: string, in: query, description: "YYYY-MM-DD, inclusive" }
+        created__year: { type: integer, in: query }
+        created__month: { type: integer, in: query }
+        added__date__gte: { type: string, in: query, description: "YYYY-MM-DD" }
+        added__date__lte: { type: string, in: query, description: "YYYY-MM-DD" }
+        modified__date__gte: { type: string, in: query, description: "YYYY-MM-DD" }
+        modified__date__lte: { type: string, in: query, description: "YYYY-MM-DD" }
+        correspondent__id: { type: integer, in: query }
+        correspondent__id__in: *p_id_in
+        correspondent__id__none: *p_id_in
+        correspondent__isnull: { type: boolean, in: query }
+        correspondent__name__icontains: { type: string, in: query }
+        document_type__id: { type: integer, in: query }
+        document_type__id__in: *p_id_in
+        document_type__id__none: *p_id_in
+        document_type__isnull: { type: boolean, in: query }
+        document_type__name__icontains: { type: string, in: query }
+        storage_path__id: { type: integer, in: query }
+        storage_path__id__in: *p_id_in
+        storage_path__id__none: *p_id_in
+        storage_path__isnull: { type: boolean, in: query }
+        tags__id__all: *p_id_in
+        tags__id__in: *p_id_in
+        tags__id__none: *p_id_in
+        tags__name__icontains: { type: string, in: query }
+        is_tagged: { type: boolean, in: query }
+        is_in_inbox: { type: boolean, in: query }
+        owner__id: { type: integer, in: query }
+        owner__id__in: *p_id_in
+        owner__id__none: *p_id_in
+        owner__isnull: { type: boolean, in: query }
+        shared_by__id: { type: integer, in: query, description: "Owned by this user and shared with others" }
+        custom_fields__id__all: *p_id_in
+        custom_fields__id__in: *p_id_in
+        custom_fields__id__none: *p_id_in
+        has_custom_fields: { type: boolean, in: query }
+        custom_field_query: { type: string, in: query, description: "JSON query, see tool description" }
+        has_duplicates: { type: boolean, in: query, description: "true = documents with a visible duplicate" }
+
+    search_documents:
+      method: GET
+      path: /api/documents/
+      access: read
+      description: >
+        Full-text search over the search index, ranked by relevance (best
+        first). Pass exactly ONE of: query (advanced syntax), text (simple
+        search over title and content, all words must match), title_search
+        (title only) or more_like_id (documents similar to that document id);
+        text or title_search may be combined with query. Advanced syntax:
+        AND, OR, NOT in capitals (a leading '-' does NOT exclude; use NOT),
+        terms without operator are ANDed, quotes for phrases, * and ?
+        wildcards; fields title:, content:, correspondent:"acme corp",
+        type:, path:, tag:unpaid (tag:a,b = both tags), original_filename:,
+        asn:[50 to 150], page_count:, num_notes:, checksum:9f86d081*,
+        created:/added:/modified: with 2024, 2024-03, 2024-03-04, yesterday,
+        "previous month", "this year", [2005 to 2009], [-1 week to now];
+        notes.note:, notes.user:alice, custom_fields.name:"Contract Number",
+        custom_fields.value:1312, barcodes.value:. Plain words do not search
+        notes or custom fields. All list_documents filters (tags__id__all,
+        correspondent__id, created__gte, ...) can narrow the hits, and paging
+        works the same. ordering: empty or 'score' = relevance, otherwise a
+        list_documents sort field. Returns {count, next, previous,
+        corrected_query (always null), results}; each result is a document (content truncated to 550 characters by
+        default) plus __search_hit__ {score, highlights (HTML with <span
+        class="match">), note_highlights, rank}. An unparsable query answers
+        400 with the reason under "query".
+      params:
+        query: { type: string, in: query, description: "Advanced full-text query (max 4096 characters)" }
+        text: { type: string, in: query, description: "Simple search over title and content" }
+        title_search: { type: string, in: query, description: "Simple search over titles" }
+        more_like_id: { type: integer, in: query, description: "Find documents similar to this document" }
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query, description: "score (default) or a list_documents sort field" }
+        fields: { type: string, in: query, description: "Comma-separated fields to return" }
+        truncate_content: { type: boolean, in: query, default: true, description: "Cut content to 550 characters" }
+        tags__id__all: *p_id_in
+        tags__id__in: *p_id_in
+        tags__id__none: *p_id_in
+        correspondent__id: { type: integer, in: query }
+        correspondent__id__in: *p_id_in
+        document_type__id: { type: integer, in: query }
+        document_type__id__in: *p_id_in
+        storage_path__id: { type: integer, in: query }
+        storage_path__id__in: *p_id_in
+        owner__id: { type: integer, in: query }
+        is_in_inbox: { type: boolean, in: query }
+        created__gte: { type: string, in: query, description: "YYYY-MM-DD, inclusive" }
+        created__lte: { type: string, in: query, description: "YYYY-MM-DD, inclusive" }
+        custom_field_query: { type: string, in: query, description: "JSON query, see list_documents" }
+
+    get_document:
+      method: GET
+      path: /api/documents/{id}/
+      access: read
+      description: >
+        Get one document with its full content (OCR text). Fields: id, title,
+        content, created (date), added, modified, correspondent,
+        document_type, storage_path, owner (ids or null), tags (ids),
+        archive_serial_number, original_file_name, archived_file_name
+        (null = no archive PDF), mime_type, page_count, notes [{id, note,
+        format, created, user {id, username}}], custom_fields [{field,
+        value}], duplicate_documents [{id, title, deleted_at}], versions
+        [{id, added, version_label, checksum, is_root}], root_document (set
+        when id is a version), permissions or user_can_change. version=<id>
+        returns content and page_count of that file version (default:
+        newest). fields='id,title,content' limits the answer.
+      params:
+        id: *p_document_id
+        fields: { type: string, in: query, description: "Comma-separated fields to return" }
+        version: { type: integer, in: query, description: "File version id for content and page_count" }
+        full_perms: *p_full_perms
+
+    get_document_root:
+      method: GET
+      path: /api/documents/{id}/root/
+      access: read
+      description: >
+        Resolve a document id that may be a file version to its root
+        document. Returns {root_id}; for a root document it returns its own
+        id.
+      params:
+        id: *p_document_id
+
+    get_document_metadata:
+      method: GET
+      path: /api/documents/{id}/metadata/
+      access: read
+      description: >
+        File-level metadata of a document (newest version, or version=<id>):
+        original_checksum, original_size (bytes), original_mime_type,
+        media_filename, original_filename, has_archive_version,
+        archive_checksum, archive_size, archive_media_filename, lang
+        (detected language), original_metadata and archive_metadata (PDF/XMP
+        and EXIF entries [{namespace, prefix, key, value}]) and barcodes
+        [{page, value, format}] found in the file.
+      params:
+        id: *p_document_id
+        version: { type: integer, in: query, description: "File version id" }
+
+    get_document_suggestions:
+      method: GET
+      path: /api/documents/{id}/suggestions/
+      access: read
+      description: >
+        Classifier and matching-rule suggestions for a document: ids of
+        correspondents, tags, document_types and storage_paths that match,
+        plus dates (YYYY-MM-DD) found in the content. Needs change permission
+        on the document. Nothing is applied; set the values with
+        update_document.
+      params:
+        id: *p_document_id
+
+    get_document_ai_suggestions:
+      method: GET
+      path: /api/documents/{id}/ai_suggestions/
+      access: read
+      description: >
+        Suggestions from the configured language model: title, ids of
+        existing correspondents, tags, document_types, storage_paths, plus
+        names the model proposes that do not exist yet
+        (suggested_correspondents, suggested_tags, suggested_document_types,
+        suggested_storage_paths) and dates. Needs the AI features enabled on
+        the server (otherwise 400 "AI is required for this feature") and
+        change permission on the document. Nothing is applied. Can take tens
+        of seconds; results are cached per document and user.
+      params:
+        id: *p_document_id
+
+    get_document_history:
+      method: GET
+      path: /api/documents/{id}/history/
+      access: read
+      description: >
+        Audit trail of a document, newest first: [{id, timestamp, action
+        (create, update, delete), changes {field: [old, new]}, actor {id,
+        username} or null}], including custom field changes. Needs the audit
+        log enabled (otherwise 400 "Audit log is disabled"), the
+        auditlog.view_logentry permission and ownership of the document (or
+        superuser).
+      params:
+        id: *p_document_id
+
+    download_document:
+      method: GET
+      path: /api/documents/{id}/download/
+      access: read
+      description: >
+        Download a document file; returns a download URL from the ToolMesh
+        file broker. By default the archive PDF (OCR text layer) when one
+        exists, otherwise the original; original=true always returns the
+        originally consumed file. version=<id> picks a file version.
+        follow_formatting=true names the file after the storage path
+        template. Works for documents in the trash too.
+      params:
+        id: *p_document_id
+        original: { type: boolean, in: query, description: "true = original file instead of archive PDF" }
+        version: { type: integer, in: query, description: "File version id" }
+        follow_formatting: { type: boolean, in: query, description: "true = filename from storage path template" }
+      response:
+        type: file_url
+
+    get_document_preview:
+      method: GET
+      path: /api/documents/{id}/preview/
+      access: read
+      description: >
+        The file for inline display (archive PDF when available, original
+        with original=true); returns a download URL from the ToolMesh file
+        broker. Same content as download_document, sent as inline.
+      params:
+        id: *p_document_id
+        original: { type: boolean, in: query, description: "true = original file" }
+        version: { type: integer, in: query, description: "File version id" }
+      response:
+        type: file_url
+
+    get_document_thumbnail:
+      method: GET
+      path: /api/documents/{id}/thumb/
+      access: read
+      description: >
+        Thumbnail of the first page as a WebP image; returns a download URL
+        from the ToolMesh file broker.
+      params:
+        id: *p_document_id
+        version: { type: integer, in: query, description: "File version id" }
+      response:
+        type: file_url
+
+    get_next_asn:
+      method: GET
+      path: /api/documents/next_asn/
+      access: read
+      description: >
+        The next free archive serial number (highest ASN in use + 1), as a
+        plain integer. Use it for archive_serial_number on upload_document or
+        update_document.
+      params: {}
+
+    get_selection_data:
+      method: POST
+      path: /api/documents/selection_data/
+      access: read
+      description: >
+        Document counts per object for a set of documents (read-only, POST
+        only because of the body): selected_correspondents,
+        selected_tags, selected_document_types, selected_storage_paths,
+        selected_custom_fields, each [{id, document_count}] over all objects
+        of that kind. Pass documents (ids) or all=true with filters (an
+        object of list_documents filter params, e.g. {"tags__id__all":
+        "3"}).
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+
+    autocomplete_search:
+      method: GET
+      path: /api/search/autocomplete/
+      access: read
+      description: >
+        Word completions from the search index for a partial term, ordered
+        by the number of visible documents containing them. Returns a list of
+        strings.
+      params:
+        term: { type: string, in: query, required: true, description: "Partial word" }
+        limit: { type: integer, in: query, description: "Number of completions, default 10" }
+
+    search_objects:
+      method: GET
+      path: /api/search/
+      access: read
+      description: >
+        Global search by name across all object kinds the user may see (the
+        web UI's top search bar): returns {total, documents, saved_views,
+        tags, correspondents, document_types, storage_paths, users, groups,
+        mail_rules, mail_accounts, workflows, custom_fields}, at most 3 hits
+        per kind. Documents match by title; with fewer than 3 title hits the
+        full-text index is searched too unless db_only=true. query needs at
+        least 3 characters. Good for resolving a name to an id.
+      params:
+        query: { type: string, in: query, required: true, description: "At least 3 characters" }
+        db_only: { type: boolean, in: query, description: "true = no full-text search for documents" }
+
+    ask_documents:
+      method: POST
+      path: /api/documents/chat/
+      access: read
+      description: >
+        Ask the configured language model a question about the documents
+        (retrieval over the AI index; read-only, POST because of the body).
+        document_id restricts the answer to one document; without it the
+        model searches every document the user may see. Returns plain text:
+        the answer, then a line "__PAPERLESS_CHAT_METADATA__" followed by
+        JSON {references: [{id, title}]} naming the source documents. Needs
+        the AI features and the AI index enabled on the server (otherwise 400
+        "AI is required for this feature"). Can take a minute.
+      params:
+        q: { type: string, in: body, required: true, description: "Question, max 4000 characters" }
+        document_id: { type: integer, in: body, description: "Restrict to this document" }
+
+    # =========================================================================
+    # Documents -- upload, update, delete
+    # =========================================================================
+
+    upload_document:
+      method: POST
+      path: /api/documents/post_document/
+      access: write
+      description: >
+        Upload a file for consumption (PDF, image, office file, e-mail,
+        text, depending on the server's parsers). Returns at once with the
+        Celery task UUID as a plain JSON string; OCR and classification run
+        in the background. Poll list_tasks(task_id=<uuid>): status success
+        carries the new document id in related_document_ids and
+        result_data.document_id, failure carries the reason (a duplicate
+        names result_data.duplicate_of). Optional values override what
+        Paperless would detect: title, created (YYYY-MM-DD or ISO datetime),
+        correspondent, document_type, storage_path (ids),
+        archive_serial_number (must be unused), custom_fields (JSON text:
+        '[3, 5]' attaches empty fields, '{"3": "INV-001", "5": 12.5}' sets
+        values). tags takes ONE tag id here (several tags cannot be sent
+        through this multipart upload); add more after the task finished with
+        edit_documents_bulk method modify_tags. Needs the add_document
+        permission. The uploader becomes the owner.
+      content_type: multipart/form-data
+      max_body_size: 100MB
+      params:
+        document: { type: file_url, in: body, required: true, description: "URL of the file to upload" }
+        title: { type: string, in: body }
+        created: { type: string, in: body, description: "YYYY-MM-DD or ISO datetime" }
+        correspondent: { type: integer, in: body }
+        document_type: { type: integer, in: body }
+        storage_path: { type: integer, in: body }
+        tags: { type: integer, in: body, description: "One tag id" }
+        archive_serial_number: { type: integer, in: body }
+        custom_fields: { type: string, in: body, description: "JSON: list of field ids or object id -> value" }
+
+    update_document:
+      method: PATCH
+      path: /api/documents/{id}/
+      access: write
+      description: >
+        Change a document; only the given fields change. tags REPLACES the
+        tag set: send every tag id that should remain, parent tags included.
+        A newly added child tag brings its parent tags along, but leaving
+        out a parent tag the document already has also removes all its
+        child tags (sending only a child id can empty the tag list). To add
+        or remove single tags use edit_documents_bulk (modify_tags).
+        custom_fields REPLACES the custom field
+        list: [{field: <id>, value}] for every field that should remain.
+        Values by field data_type: string (max 128 characters), longtext,
+        url, date (YYYY-MM-DD), boolean, integer, float, monetary ('EUR12.50'
+        or 12.5), documentlink (list of document ids, linked both ways),
+        select (the option id from the field's extra_data.select_options,
+        not the label). null clears correspondent, document_type,
+        storage_path, archive_serial_number or owner. created is a date
+        (YYYY-MM-DD). remove_inbox_tags=true drops all inbox tags.
+        content replaces the stored text of the newest file version (or of
+        version=<id>). Changing owner or set_permissions needs ownership or
+        superuser. Returns the updated document with full permissions.
+        Workflows with a "document updated" trigger run afterwards.
+      params:
+        id: *p_document_id
+        version: { type: integer, in: query, description: "File version whose content is changed" }
+        title: { type: string, in: body }
+        correspondent: { type: integer, in: body, description: "Correspondent id or null" }
+        document_type: { type: integer, in: body, description: "Document type id or null" }
+        storage_path: { type: integer, in: body, description: "Storage path id or null" }
+        tags: { type: array, in: body, description: "Complete list of tag ids" }
+        created: { type: string, in: body, description: "YYYY-MM-DD" }
+        archive_serial_number: { type: integer, in: body, description: "ASN or null" }
+        content: { type: string, in: body, description: "Replacement text content" }
+        custom_fields: { type: array, in: body, description: "Complete list of {field, value}" }
+        remove_inbox_tags: { type: boolean, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_document:
+      method: DELETE
+      path: /api/documents/{id}/
+      access: dangerous
+      description: >
+        Move one document to the trash (with all its file versions). It stays
+        restorable with restore_trash until the server empties the trash
+        (default after 30 days) or empty_trash runs. Returns no content
+        (204).
+      params:
+        id: *p_document_id
+
+    # =========================================================================
+    # Documents -- bulk and PDF operations (asynchronous)
+    # =========================================================================
+
+    edit_documents_bulk:
+      method: POST
+      path: /api/documents/bulk_edit/
+      access: dangerous
+      description: >
+        Change metadata of many documents at once (asynchronous; returns
+        {result: "OK", task_id}). Select documents by ids, or all=true plus
+        filters (list_documents filter params as an object, e.g. {"tags__id__all":
+        "4", "is_in_inbox": "true"}) and optional excluded_documents. method
+        and parameters: set_correspondent {correspondent: id or null};
+        set_document_type {document_type: id or null}; set_storage_path
+        {storage_path: id or null}; add_tag {tag: id}; remove_tag {tag: id};
+        modify_tags {add_tags: [ids], remove_tags: [ids]} (both keys
+        required, may be empty); modify_custom_fields {add_custom_fields:
+        {"<field id>": value} or [ids], remove_custom_fields: [ids]} (both
+        keys required); set_permissions {set_permissions: {view: {users,
+        groups}, change: {users, groups}}, owner: id or null, merge: true =
+        add to existing permissions instead of replacing them} (owner only);
+        run_workflow {workflow: id} (runs a workflow with a manual trigger,
+        owner only). Classified dangerous because the endpoint also still
+        accepts the legacy methods delete, reprocess, rotate, merge,
+        edit_pdf, split and delete_pages; use delete_documents and the other
+        dedicated tools instead.
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+        method: { type: string, in: body, required: true, description: "set_correspondent, set_document_type, set_storage_path, add_tag, remove_tag, modify_tags, modify_custom_fields, set_permissions, run_workflow" }
+        parameters: { type: object, in: body, required: true, description: "Method arguments, see tool description" }
+
+    delete_documents:
+      method: POST
+      path: /api/documents/delete/
+      access: dangerous
+      description: >
+        Move many documents to the trash (asynchronous; returns {result:
+        "OK", task_id}). Select by documents (ids) or all=true with filters
+        (list_documents filter params as an object) and excluded_documents.
+        Needs the delete_document permission and ownership of every document
+        (or superuser). Restorable with restore_trash.
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+
+    reprocess_documents:
+      method: POST
+      path: /api/documents/reprocess/
+      access: write
+      description: >
+        Run OCR and text extraction again on the newest file version of the
+        selected documents (asynchronous; returns {result: "OK", task_id}).
+        The stored content and archive PDF are replaced; manual edits to
+        content are lost. remote_ocr=true sends the files to the configured
+        remote OCR engine. Select by documents or all=true with filters.
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+        remote_ocr: { type: boolean, in: body, description: "Use the remote OCR engine" }
+
+    rotate_documents:
+      method: POST
+      path: /api/documents/rotate/
+      access: write
+      description: >
+        Rotate all pages of the selected documents by degrees (a multiple of
+        90; 90 = clockwise). Asynchronous, returns {result: "OK", task_id};
+        the rotated file is stored as a new file version. Needs ownership of
+        the documents. Select by documents or all=true with filters.
+        source_mode explicit_selection rotates the given version ids instead
+        of the newest version of each root.
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+        degrees: { type: integer, in: body, required: true, description: "90, 180, 270 (multiple of 90)" }
+        source_mode: *p_source_mode
+
+    merge_documents:
+      method: POST
+      path: /api/documents/merge/
+      access: dangerous
+      description: >
+        Merge PDF documents in the given order into one new document
+        (asynchronous; returns {result: "OK", task_id}; the new document
+        appears like an upload). metadata_document_id copies title, tags,
+        correspondent and the other metadata from that document.
+        archive_fallback=true uses archive PDFs for non-PDF originals.
+        delete_originals=true moves the source documents to the trash after
+        merging (needs delete permission and ownership) -- that is why this
+        tool is classified dangerous. Needs the add_document permission.
+      params:
+        documents: { type: array, in: body, required: true, description: "Document ids in page order" }
+        metadata_document_id: { type: integer, in: body }
+        delete_originals: { type: boolean, in: body }
+        archive_fallback: { type: boolean, in: body }
+        source_mode: *p_source_mode
+
+    merge_documents_as_versions:
+      method: POST
+      path: /api/documents/merge_as_versions/
+      access: dangerous
+      description: >
+        Turn documents into file versions of one root document
+        (asynchronous; returns {result: "OK", task_id}). documents: at least
+        two top-level document ids; root_document_id: one of them, which
+        keeps its metadata. The others stop being documents of their own.
+        version_label (max 64 characters) only when merging exactly one
+        source document. Needs ownership and the delete_document permission.
+      params:
+        documents: { type: array, in: body, required: true, description: "At least two document ids" }
+        root_document_id: { type: integer, in: body, required: true }
+        version_label: { type: string, in: body }
+
+    edit_document_pdf:
+      method: POST
+      path: /api/documents/edit_pdf/
+      access: dangerous
+      description: >
+        Rebuild one PDF document from a list of page operations
+        (asynchronous; returns {result: "OK", task_id}). documents: exactly
+        one id. operations: [{page: 1-based source page, rotate: degrees
+        (multiple of 90, optional), doc: output document index (optional,
+        default 0)}] in output order; leaving a page out deletes it, several
+        doc indexes split the file into several new documents.
+        update_document=true stores the result as a new file version of the
+        same document (single output only); otherwise new documents are
+        created (include_metadata copies metadata, default true) and
+        delete_original=true trashes the source -- that is why this tool is
+        classified dangerous. Needs ownership.
+      params:
+        documents: { type: array, in: body, required: true, description: "Exactly one document id" }
+        operations: { type: array, in: body, required: true, description: "[{page, rotate?, doc?}]" }
+        update_document: { type: boolean, in: body }
+        include_metadata: { type: boolean, in: body }
+        delete_original: { type: boolean, in: body }
+        source_mode: *p_source_mode
+
+    remove_document_password:
+      method: POST
+      path: /api/documents/remove_password/
+      access: dangerous
+      description: >
+        Remove the password protection of a PDF document using the given
+        password (asynchronous; returns {result: "OK", task_id}).
+        update_document=true stores the unprotected file as a new version;
+        otherwise a new document is created (include_metadata copies
+        metadata) and delete_original=true trashes the protected one.
+        Needs ownership.
+      params:
+        documents: { type: array, in: body, required: true, description: "Document ids" }
+        password: { type: string, in: body, required: true }
+        update_document: { type: boolean, in: body }
+        include_metadata: { type: boolean, in: body }
+        delete_original: { type: boolean, in: body }
+        source_mode: *p_source_mode
+
+    download_documents_bulk:
+      method: POST
+      path: /api/documents/bulk_download/
+      access: read
+      description: >
+        Download several documents as one ZIP file; returns a download URL
+        from the ToolMesh file broker (read-only, POST because of the body).
+        content: archive (default; archive PDFs, originals where there is no
+        archive version), originals, or both. compression: none (default),
+        deflated, bzip2, lzma. follow_formatting=true names files after the
+        storage path template. Select by documents or all=true with filters.
+      params:
+        documents: *p_documents_select
+        all: *p_select_all
+        filters: *p_select_filters
+        excluded_documents: *p_excluded_documents
+        content: { type: string, in: body, description: "archive, originals or both" }
+        compression: { type: string, in: body, description: "none, deflated, bzip2 or lzma" }
+        follow_formatting: { type: boolean, in: body }
+      response:
+        type: file_url
+
+    email_documents:
+      method: POST
+      path: /api/documents/email/
+      access: dangerous
+      description: >
+        Send documents as e-mail attachments through the server's SMTP
+        settings. addresses: comma-separated recipients
+        ("alice@example.com, bob@example.org"); subject and message are
+        required; use_archive_version (default true) attaches archive PDFs.
+        Returns {message: "Email sent"}. Sending cannot be undone and hands
+        documents to outside recipients, so this tool is classified
+        dangerous. Fails with 500 when no mail server is configured.
+      params:
+        documents: { type: array, in: body, required: true, description: "Document ids" }
+        addresses: { type: string, in: body, required: true, description: "Comma-separated e-mail addresses" }
+        subject: { type: string, in: body, required: true }
+        message: { type: string, in: body, required: true }
+        use_archive_version: { type: boolean, in: body }
+
+    # =========================================================================
+    # Documents -- file versions
+    # =========================================================================
+
+    upload_document_version:
+      method: POST
+      path: /api/documents/{id}/update_version/
+      access: write
+      description: >
+        Upload a new file version for a document (for example a corrected
+        scan). The metadata stays on the root document; the new file is
+        consumed in the background. Returns the Celery task UUID as a plain
+        string; poll list_tasks(task_id=...). version_label: optional, max 64
+        characters. Needs change permission on the document.
+      content_type: multipart/form-data
+      max_body_size: 100MB
+      params:
+        id: *p_document_id
+        document: { type: file_url, in: body, required: true, description: "URL of the new file" }
+        version_label: { type: string, in: body }
+
+    update_document_version_label:
+      method: PATCH
+      path: /api/documents/{id}/versions/{version_id}/
+      access: write
+      description: >
+        Set or clear (null or empty) the label of a file version. id is the
+        root document, version_id a version from get_document's versions
+        list. Returns {id, added, version_label, checksum, is_root}.
+      params:
+        id: *p_document_id
+        version_id: { type: integer, in: path, required: true, description: "Version id" }
+        version_label: { type: string, in: body, required: true, description: "Max 64 characters, null clears" }
+
+    delete_document_version:
+      method: DELETE
+      path: /api/documents/{id}/versions/{version_id}/
+      access: dangerous
+      description: >
+        Delete one file version of a document. The version moves to the
+        trash (list_trash shows it while its document is not in the trash;
+        empty_trash with its id removes it for good). The root (original)
+        version cannot be deleted this way (400; delete the document
+        instead). Returns {result: "OK", current_version_id}.
+      params:
+        id: *p_document_id
+        version_id: { type: integer, in: path, required: true, description: "Version id" }
+
+    # =========================================================================
+    # Notes
+    # =========================================================================
+
+    list_document_notes:
+      method: GET
+      path: /api/documents/{document_id}/notes/
+      access: read
+      description: >
+        Notes of a document: [{id, note, format (plain or markdown), created,
+        user {id, username, first_name, last_name}}]. Not paginated.
+      params:
+        document_id: *p_document_id
+      pagination: none
+
+    add_document_note:
+      method: POST
+      path: /api/documents/{document_id}/notes/
+      access: write
+      description: >
+        Add a note to a document. format: plain (default) or markdown. Needs
+        change permission on the document. Returns the document's complete
+        note list after the change.
+      params:
+        document_id: *p_document_id
+        note: { type: string, in: body, required: true }
+        format: { type: string, in: body, description: "plain or markdown" }
+
+    delete_document_note:
+      method: DELETE
+      path: /api/documents/{document_id}/notes/
+      access: dangerous
+      description: >
+        Delete one note of a document. document_id is the document, id the
+        note's id from list_document_notes. Needs change permission on the
+        document. Returns the remaining notes.
+      params:
+        document_id: *p_document_id
+        id: { type: integer, in: query, required: true, description: "Note id" }
+
+    # =========================================================================
+    # Share links and share link bundles
+    # =========================================================================
+
+    list_document_share_links:
+      method: GET
+      path: /api/documents/{id}/share_links/
+      access: read
+      description: >
+        Active (not expired) share links of one document, newest first:
+        [{id, created, expiration, slug, document, document_title,
+        file_version}]. The public address is <instance>/share/<slug>. Needs
+        change permission on the document.
+      params:
+        id: *p_document_id
+      pagination: none
+
+    list_share_links:
+      method: GET
+      path: /api/share_links/
+      access: read
+      description: >
+        All share links the user may see, paginated {count, next, previous,
+        results}: id, created, expiration (null = never), slug, document,
+        document_title, file_version (archive or original). Includes expired
+        links. Filters: created__gte/__lte, expiration__gte/__lte (ISO
+        datetimes). ordering: created, expiration, document__title ('-' for
+        descending).
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        created__gte: { type: string, in: query, description: "ISO datetime" }
+        created__lte: { type: string, in: query, description: "ISO datetime" }
+        expiration__gte: { type: string, in: query, description: "ISO datetime" }
+        expiration__lte: { type: string, in: query, description: "ISO datetime" }
+
+    get_share_link:
+      method: GET
+      path: /api/share_links/{id}/
+      access: read
+      description: "One share link: id, created, expiration, slug, document, document_title, file_version. Public address: <instance>/share/<slug>."
+      params:
+        id: *p_id
+
+    create_share_link:
+      method: POST
+      path: /api/share_links/
+      access: write
+      description: >
+        Create a public share link for one document: anyone with the address
+        <instance>/share/<slug> can download it without login until
+        expiration (ISO datetime; omit or null = never expires).
+        file_version: archive (default) or original. Returns the link with
+        its slug.
+      params:
+        document: { type: integer, in: body, required: true, description: "Document id" }
+        expiration: { type: string, in: body, description: "ISO datetime, null = never" }
+        file_version: { type: string, in: body, description: "archive or original" }
+
+    delete_share_link:
+      method: DELETE
+      path: /api/share_links/{id}/
+      access: dangerous
+      description: "Revoke a share link; the public address stops working at once. Returns no content (204)."
+      params:
+        id: *p_id
+
+    list_share_link_bundles:
+      method: GET
+      path: /api/share_link_bundles/
+      access: read
+      description: >
+        Share link bundles (several documents as one ZIP behind one public
+        link), paginated: id, created, expiration, slug, file_version, status
+        (pending, processing, ready, failed), size_bytes, last_error,
+        built_at, documents (ids), document_count. Filters: status,
+        documents (comma-separated ids; bundles containing any of them),
+        created__gte/__lte, expiration__gte/__lte. ordering: created,
+        expiration, status.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        status: { type: string, in: query, description: "pending, processing, ready or failed" }
+        documents: *p_id_in
+        created__gte: { type: string, in: query, description: "ISO datetime" }
+        created__lte: { type: string, in: query, description: "ISO datetime" }
+        expiration__gte: { type: string, in: query, description: "ISO datetime" }
+        expiration__lte: { type: string, in: query, description: "ISO datetime" }
+
+    get_share_link_bundle:
+      method: GET
+      path: /api/share_link_bundles/{id}/
+      access: read
+      description: "One share link bundle with status (pending, processing, ready, failed), size_bytes, last_error, documents and slug. Public address: <instance>/share/<slug> once status is ready."
+      params:
+        id: *p_id
+
+    create_share_link_bundle:
+      method: POST
+      path: /api/share_link_bundles/
+      access: write
+      description: >
+        Create a public ZIP bundle of several documents. document_ids: list
+        of document ids (no duplicates, user must be allowed to view each);
+        expiration_days: days until the link expires (omit = never);
+        file_version: archive (default) or original. The ZIP is built in the
+        background: status starts as pending; poll get_share_link_bundle
+        until ready. Returns the bundle with its slug (201).
+      params:
+        document_ids: { type: array, in: body, required: true, description: "Document ids" }
+        expiration_days: { type: integer, in: body }
+        file_version: { type: string, in: body, description: "archive or original" }
+
+    rebuild_share_link_bundle:
+      method: POST
+      path: /api/share_link_bundles/{id}/rebuild/
+      access: write
+      description: >
+        Build the ZIP of a bundle again (after a failure or document
+        changes). Resets status to pending; 400 while the bundle is already
+        processing. Returns the bundle.
+      params:
+        id: *p_id
+
+    delete_share_link_bundle:
+      method: DELETE
+      path: /api/share_link_bundles/{id}/
+      access: dangerous
+      description: "Delete a share link bundle and its ZIP; the public address stops working. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Trash
+    # =========================================================================
+
+    list_trash:
+      method: GET
+      path: /api/trash/
+      access: read
+      description: >
+        Documents in the trash, paginated {count, next, previous, results};
+        each a document with deleted_at. Only documents the user owns (or all
+        for a superuser). A deleted file version appears on its own only
+        while its document is not in the trash; emptying a document also
+        removes its versions. The server deletes them for good after its trash
+        delay (get_ui_settings: settings.trash_delay, default 30 days).
+      params:
+        page: *p_page
+        page_size: *p_page_size
+
+    restore_trash:
+      method: POST
+      path: /api/trash/
+      access: dangerous
+      description: >
+        Restore documents from the trash (with their file versions).
+        documents: ids from list_trash (required; restore root documents,
+        not single versions). Returns {result: "OK", doc_ids}. Leave action
+        at its default 'restore'. Classified dangerous because the same
+        endpoint empties the trash when action is 'empty'.
+      params:
+        documents: { type: array, in: body, required: true, description: "Document ids in the trash" }
+        action: { type: string, in: body, default: "restore", description: "Constant 'restore'" }
+
+    empty_trash:
+      method: POST
+      path: /api/trash/
+      access: dangerous
+      description: >
+        Delete documents in the trash permanently, with their files. With
+        documents (ids) only those; without documents EVERY document in the
+        trash the user may delete. Cannot be undone. Returns {result: "OK",
+        doc_ids}.
+      params:
+        documents: { type: array, in: body, description: "Document ids; omit = empty the whole trash" }
+        action: { type: string, in: body, default: "empty", description: "Constant 'empty'" }
+
+    # =========================================================================
+    # Tags
+    # =========================================================================
+
+    list_tags:
+      method: GET
+      path: /api/tags/
+      access: read
+      description: >
+        List tags, sorted by name, paginated {count, next, previous, results}.
+        Each: id, slug, name, color (#rrggbb), text_color, is_inbox_tag,
+        match, matching_algorithm (0 none, 1 any, 2 all, 3 exact, 4 regex, 5
+        fuzzy, 6 auto), is_insensitive, document_count (visible documents),
+        parent (id or null), children (nested tag objects), owner,
+        user_can_change. Child tags also appear at the top level of the list;
+        is_root=true lists only top-level tags. Filters: name__icontains,
+        name__iexact, name__istartswith, id__in. ordering: name, color,
+        match, matching_algorithm, document_count ('-' for descending).
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        full_perms: *p_full_perms
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        name__istartswith: *p_name_istartswith
+        id__in: *p_id_in
+        is_root: { type: boolean, in: query, description: "true = only tags without parent" }
+
+    get_tag:
+      method: GET
+      path: /api/tags/{id}/
+      access: read
+      description: "One tag with color, is_inbox_tag, matching rule, document_count, parent and nested children."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_tag:
+      method: POST
+      path: /api/tags/
+      access: write
+      description: >
+        Create a tag. name is unique per owner. color: '#rrggbb' (default
+        '#a6cee3'). is_inbox_tag=true adds it to every newly consumed
+        document. parent nests it under another tag. match and
+        matching_algorithm (0 none, 1 any word (default), 2 all words, 3
+        exact, 4 regex, 5 fuzzy, 6 auto) assign it automatically on
+        consumption. owner defaults to the token's user.
+      params:
+        name: { type: string, in: body, required: true }
+        color: { type: string, in: body, description: "#rrggbb" }
+        is_inbox_tag: { type: boolean, in: body }
+        parent: { type: integer, in: body, description: "Parent tag id or null" }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_tag:
+      method: PATCH
+      path: /api/tags/{id}/
+      access: write
+      description: >
+        Change a tag; only the given fields change. Moving a tag under a new
+        parent also adds the new ancestors to documents carrying it; a tag
+        cannot become its own descendant (400). Matching codes as in
+        create_tag.
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        color: { type: string, in: body, description: "#rrggbb" }
+        is_inbox_tag: { type: boolean, in: body }
+        parent: { type: integer, in: body, description: "Parent tag id or null" }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_tag:
+      method: DELETE
+      path: /api/tags/{id}/
+      access: dangerous
+      description: "Delete a tag AND all its child tags; documents lose them. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Correspondents
+    # =========================================================================
+
+    list_correspondents:
+      method: GET
+      path: /api/correspondents/
+      access: read
+      description: >
+        List correspondents (senders/recipients), sorted by name, paginated.
+        Each: id, slug, name, match, matching_algorithm, is_insensitive,
+        document_count, owner, user_can_change. last_correspondence=true adds
+        the date of the newest document per correspondent (also needed for
+        ordering=last_correspondence). Filters: name__icontains,
+        name__iexact, name__istartswith, id__in. ordering: name, match,
+        matching_algorithm, document_count, last_correspondence.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        full_perms: *p_full_perms
+        last_correspondence: { type: boolean, in: query, description: "Add the newest document date" }
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        name__istartswith: *p_name_istartswith
+        id__in: *p_id_in
+
+    get_correspondent:
+      method: GET
+      path: /api/correspondents/{id}/
+      access: read
+      description: "One correspondent with matching rule, document_count and last_correspondence (date of the newest document)."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_correspondent:
+      method: POST
+      path: /api/correspondents/
+      access: write
+      description: >
+        Create a correspondent. name is unique per owner. match and
+        matching_algorithm (0 none, 1 any word (default), 2 all words, 3
+        exact, 4 regex, 5 fuzzy, 6 auto) assign it automatically.
+      params:
+        name: { type: string, in: body, required: true }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_correspondent:
+      method: PATCH
+      path: /api/correspondents/{id}/
+      access: write
+      description: "Change a correspondent; only the given fields change. Matching codes as in create_correspondent."
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_correspondent:
+      method: DELETE
+      path: /api/correspondents/{id}/
+      access: dangerous
+      description: "Delete a correspondent; its documents keep existing without correspondent. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Document types
+    # =========================================================================
+
+    list_document_types:
+      method: GET
+      path: /api/document_types/
+      access: read
+      description: >
+        List document types (invoice, contract, ...), sorted by name,
+        paginated. Each: id, slug, name, match, matching_algorithm,
+        is_insensitive, document_count, owner, user_can_change. Filters:
+        name__icontains, name__iexact, name__istartswith, id__in. ordering:
+        name, match, matching_algorithm, document_count.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        full_perms: *p_full_perms
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        name__istartswith: *p_name_istartswith
+        id__in: *p_id_in
+
+    get_document_type:
+      method: GET
+      path: /api/document_types/{id}/
+      access: read
+      description: "One document type with matching rule and document_count."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_document_type:
+      method: POST
+      path: /api/document_types/
+      access: write
+      description: >
+        Create a document type. name is unique per owner. match and
+        matching_algorithm (0 none, 1 any word (default), 2 all words, 3
+        exact, 4 regex, 5 fuzzy, 6 auto) assign it automatically.
+      params:
+        name: { type: string, in: body, required: true }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_document_type:
+      method: PATCH
+      path: /api/document_types/{id}/
+      access: write
+      description: "Change a document type; only the given fields change. Matching codes as in create_document_type."
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_document_type:
+      method: DELETE
+      path: /api/document_types/{id}/
+      access: dangerous
+      description: "Delete a document type; its documents keep existing without type. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Storage paths
+    # =========================================================================
+
+    list_storage_paths:
+      method: GET
+      path: /api/storage_paths/
+      access: read
+      description: >
+        List storage paths (file name templates that decide where files are
+        stored on disk), sorted by name, paginated. Each: id, slug, name,
+        path (template), match, matching_algorithm, is_insensitive,
+        document_count, owner, user_can_change. Filters: name__icontains,
+        name__iexact, path__icontains, id__in. ordering: name, path, match,
+        matching_algorithm, document_count.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        full_perms: *p_full_perms
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        path__icontains: { type: string, in: query }
+        id__in: *p_id_in
+
+    get_storage_path:
+      method: GET
+      path: /api/storage_paths/{id}/
+      access: read
+      description: "One storage path with its template, matching rule and document_count."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_storage_path:
+      method: POST
+      path: /api/storage_paths/
+      access: write
+      description: >
+        Create a storage path. path is a Jinja template relative to the media
+        directory, without file extension, e.g. '{{ created_year }}/{{
+        correspondent }}/{{ title }}'. Variables include title,
+        correspondent, document_type, created, created_year, created_month,
+        created_day, added, added_year, asn, tag_list, owner_username,
+        original_name, doc_pk and custom_fields; check a template with
+        test_storage_path first (an unknown variable answers 400 "Invalid
+        variable detected."). Matching codes: 0 none, 1 any word (default),
+        2 all, 3 exact, 4 regex, 5 fuzzy, 6 auto.
+      params:
+        name: { type: string, in: body, required: true }
+        path: { type: string, in: body, required: true, description: "File name template" }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_storage_path:
+      method: PATCH
+      path: /api/storage_paths/{id}/
+      access: write
+      description: >
+        Change a storage path; only the given fields change. Every document
+        using it is renamed or moved on disk in the background.
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        path: { type: string, in: body, description: "File name template" }
+        match: *p_match
+        matching_algorithm: *p_matching_algorithm
+        is_insensitive: *p_is_insensitive
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_storage_path:
+      method: DELETE
+      path: /api/storage_paths/{id}/
+      access: dangerous
+      description: "Delete a storage path; its documents move back to the default file name format in the background. Returns no content (204)."
+      params:
+        id: *p_id
+
+    test_storage_path:
+      method: POST
+      path: /api/storage_paths/test/
+      access: read
+      description: >
+        Render a storage path template for one document without changing
+        anything (POST because of the body). Returns the resulting relative
+        file path as a string (with extension), or an empty result when the
+        template renders to nothing.
+      params:
+        path: { type: string, in: body, required: true, description: "Template to test" }
+        document: { type: integer, in: body, required: true, description: "Document id" }
+
+    # =========================================================================
+    # Custom fields
+    # =========================================================================
+
+    list_custom_fields:
+      method: GET
+      path: /api/custom_fields/
+      access: read
+      description: >
+        List custom field definitions, sorted by name, paginated. Each: id,
+        name, data_type (string, longtext, url, date, boolean, integer,
+        float, monetary, documentlink, select), extra_data (select:
+        {select_options: [{id, label}]}; monetary: {default_currency}),
+        document_count. For select fields documents store the option id, not
+        the label. Filters: name__icontains, name__iexact, id__in.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        id__in: *p_id_in
+
+    get_custom_field:
+      method: GET
+      path: /api/custom_fields/{id}/
+      access: read
+      description: "One custom field definition with data_type, extra_data (select options) and document_count."
+      params:
+        id: *p_id
+
+    create_custom_field:
+      method: POST
+      path: /api/custom_fields/
+      access: write
+      description: >
+        Define a custom field. name is unique across the instance.
+        data_type: string (max 128 characters), longtext, url, date, boolean,
+        integer, float, monetary, documentlink, select. select needs
+        extra_data {select_options: [{label: "Open"}, {label: "Paid"}]}
+        (ids are generated); monetary may take extra_data {default_currency:
+        "EUR"} (3 letters). Attach values to documents with update_document
+        or edit_documents_bulk (modify_custom_fields).
+      params:
+        name: { type: string, in: body, required: true }
+        data_type: { type: string, in: body, required: true, description: "string, longtext, url, date, boolean, integer, float, monetary, documentlink, select" }
+        extra_data: { type: object, in: body, description: "select_options or default_currency" }
+
+    update_custom_field:
+      method: PATCH
+      path: /api/custom_fields/{id}/
+      access: write
+      description: >
+        Change a custom field definition. For select fields send the
+        complete select_options list in extra_data, keeping the id of every
+        existing option (options without id are new; a missing option is
+        removed and documents lose that value).
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        data_type: { type: string, in: body }
+        extra_data: { type: object, in: body }
+
+    delete_custom_field:
+      method: DELETE
+      path: /api/custom_fields/{id}/
+      access: dangerous
+      description: "Delete a custom field and its value on every document. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Bulk object operations
+    # =========================================================================
+
+    edit_objects_bulk:
+      method: POST
+      path: /api/bulk_edit_objects/
+      access: dangerous
+      description: >
+        Delete or set permissions on many tags, correspondents, document
+        types or storage paths at once. object_type: tags, correspondents,
+        document_types or storage_paths. operation: delete or
+        set_permissions. Select with objects (ids) or all=true plus filters
+        (that kind's list filter params as an object, e.g. {"name__icontains":
+        "old"}). For set_permissions pass owner (id or null) and/or
+        permissions {view: {users, groups}, change: {users, groups}}; merge
+        =true adds to the existing permissions instead of replacing them.
+        Synchronous; returns {result: "OK"}.
+      params:
+        object_type: { type: string, in: body, required: true, description: "tags, correspondents, document_types, storage_paths" }
+        operation: { type: string, in: body, required: true, description: "delete or set_permissions" }
+        objects: { type: array, in: body, description: "Object ids (required unless all=true)" }
+        all: { type: boolean, in: body }
+        filters: { type: object, in: body }
+        owner: *p_owner
+        permissions: { type: object, in: body, description: "{view: {users, groups}, change: {users, groups}}" }
+        merge: { type: boolean, in: body }
+
+    # =========================================================================
+    # Saved views
+    # =========================================================================
+
+    list_saved_views:
+      method: GET
+      path: /api/saved_views/
+      access: read
+      description: >
+        List saved views (stored document list filters), paginated. Each:
+        id, name, icon, sort_field, sort_reverse, filter_rules [{rule_type,
+        value}], page_size, display_mode (table, smallCards, largeCards),
+        display_fields, owner, user_can_change. ordering: name.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        full_perms: *p_full_perms
+
+    get_saved_view:
+      method: GET
+      path: /api/saved_views/{id}/
+      access: read
+      description: "One saved view with its filter_rules, sorting and display settings."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_saved_view:
+      method: POST
+      path: /api/saved_views/
+      access: write
+      description: >
+        Create a saved view. filter_rules: [{rule_type, value}] with value as
+        a string. Common rule types: 0 title contains, 1 content contains, 2
+        ASN is, 3 correspondent is, 4 document type is, 5 is in inbox, 6 has
+        tag, 7 has any tag, 8 created before, 9 created after, 13 added
+        before, 14 added after, 17 does not have tag, 19 title or content
+        contains, 20 full-text query, 22 has tags in, 25 storage path is, 26
+        has correspondent in, 28 has document type in, 30 has storage path
+        in, 32 owner is, 36 has custom field value, 42 custom fields query,
+        47 mime type is, 48 simple title search, 49 simple text search, 50
+        has duplicates. sort_field: a list_documents ordering field without
+        '-' (created, added, title, ...), sort_reverse=true for descending.
+        display_mode: table, smallCards or largeCards; display_fields: title,
+        created, added, tag, correspondent, documenttype, storagepath, note,
+        owner, shared, asn, pagecount, custom_field_<id>. Whether the view is
+        shown on the dashboard or sidebar is a per-user web UI setting, not
+        part of the view.
+      params:
+        name: { type: string, in: body, required: true }
+        filter_rules: { type: array, in: body, required: true, description: "[{rule_type, value}]" }
+        sort_field: { type: string, in: body }
+        sort_reverse: { type: boolean, in: body }
+        icon: { type: string, in: body, description: "Bootstrap icon name, e.g. receipt, inbox, bank" }
+        page_size: { type: integer, in: body }
+        display_mode: { type: string, in: body, description: "table, smallCards, largeCards" }
+        display_fields: { type: array, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_saved_view:
+      method: PATCH
+      path: /api/saved_views/{id}/
+      access: write
+      description: >
+        Change a saved view; only the given fields change, but filter_rules
+        REPLACES all rules. Rule types and fields as in create_saved_view.
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        filter_rules: { type: array, in: body, description: "Complete list of [{rule_type, value}]" }
+        sort_field: { type: string, in: body }
+        sort_reverse: { type: boolean, in: body }
+        icon: { type: string, in: body }
+        page_size: { type: integer, in: body }
+        display_mode: { type: string, in: body }
+        display_fields: { type: array, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_saved_view:
+      method: DELETE
+      path: /api/saved_views/{id}/
+      access: dangerous
+      description: "Delete a saved view (documents are not affected). Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Workflows, workflow triggers and workflow actions
+    # =========================================================================
+
+    list_workflows:
+      method: GET
+      path: /api/workflows/
+      access: read
+      description: >
+        List workflows in execution order, paginated. Each: id, name, order,
+        enabled, triggers [...], actions [...] (fields as in
+        create_workflow). Webhook headers and PDF passwords inside actions are
+        masked. Filters: enabled, trigger_type (1-5), id__in.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        enabled: { type: boolean, in: query }
+        trigger_type: { type: integer, in: query, description: "1 consumption, 2 added, 3 updated, 4 scheduled, 5 manual" }
+        id__in: *p_id_in
+      response:
+        redact:
+          - "$.results[*].actions[*].webhook.headers"
+          - "$.results[*].actions[*].passwords"
+
+    get_workflow:
+      method: GET
+      path: /api/workflows/{id}/
+      access: read
+      description: "One workflow with its triggers and actions (fields as in create_workflow); webhook headers and PDF passwords are masked."
+      params:
+        id: *p_id
+      response:
+        redact:
+          - "$.actions[*].webhook.headers"
+          - "$.actions[*].passwords"
+
+    create_workflow:
+      method: POST
+      path: /api/workflows/
+      access: admin
+      response:
+        redact:
+          - "$.actions[*].webhook.headers"
+          - "$.actions[*].passwords"
+      description: >
+        Create a workflow: when a trigger fires, its actions run in order.
+        Workflows run for every user's documents and can e-mail documents or
+        call webhooks, so this tool is classified admin. triggers: list of
+        trigger objects: type (1 consumption started, 2 document added, 3
+        document updated, 4 scheduled, 5 manual via run_workflow), sources
+        (list: 1 consume folder, 2 API upload, 3 mail fetch, 4 web UI;
+        consumption only), filter_filename and filter_path (shell globs like
+        '*invoice*'), filter_mailrule (id), match + matching_algorithm (0
+        none, 1 any, 2 all, 3 exact, 4 regex, 5 fuzzy) on the content,
+        filter_has_tags (any of), filter_has_all_tags, filter_has_not_tags,
+        filter_has_correspondent, filter_has_any_correspondents,
+        filter_has_not_correspondents, the same for document_types and
+        storage_paths, filter_custom_field_query (JSON text like
+        list_documents); scheduled triggers: schedule_date_field (added,
+        created, modified, custom_field), schedule_date_custom_field,
+        schedule_offset_days, schedule_is_recurring,
+        schedule_recurring_interval_days. actions: list of action objects:
+        type 1 assignment (assign_title template, assign_tags,
+        assign_correspondent, assign_document_type, assign_storage_path,
+        assign_owner, assign_view_users/groups, assign_change_users/groups,
+        assign_custom_fields + assign_custom_fields_values {"<id>": value}),
+        2 removal (remove_tags or remove_all_tags, remove_correspondents,
+        remove_document_types, remove_storage_paths, remove_custom_fields,
+        remove_owners, remove_view_users/groups, remove_change_users/groups,
+        remove_all_permissions, each with a remove_all_* switch), 3 email
+        (email {subject, body, to, include_document}), 4 webhook (webhook
+        {url, use_params, as_json, params, body, headers, include_document}),
+        5 password removal (passwords: list of PDF passwords to try), 6 move
+        to trash, 7 remote OCR, 8 apply AI suggestions (ai_suggestion_fields:
+        title, tags, correspondent, document_type, storage_path, created;
+        ai_create_missing, ai_overwrite_existing). Title and e-mail texts
+        take placeholders such as {{ correspondent }}, {{ document_title }},
+        {{ created }}. order: position among workflows.
+      params:
+        name: { type: string, in: body, required: true }
+        order: { type: integer, in: body }
+        enabled: { type: boolean, in: body }
+        triggers: { type: array, in: body, required: true, description: "List of trigger objects" }
+        actions: { type: array, in: body, required: true, description: "List of action objects" }
+
+    update_workflow:
+      method: PATCH
+      path: /api/workflows/{id}/
+      access: admin
+      description: >
+        Change a workflow; only the given fields change. triggers and actions
+        each REPLACE the whole list: send every trigger/action that should
+        remain, with its id to keep it (objects without id are created,
+        missing ones deleted). Every update also deletes ALL triggers and
+        actions that belong to no workflow, including ones made with
+        create_workflow_trigger / create_workflow_action and not attached
+        yet. Webhook headers and PDF passwords come back masked as
+        "[REDACTED]" from get_workflow: when resending an action, give the
+        real values or leave the actions list out of the change. Fields as
+        in create_workflow.
+      response:
+        redact:
+          - "$.actions[*].webhook.headers"
+          - "$.actions[*].passwords"
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        order: { type: integer, in: body }
+        enabled: { type: boolean, in: body }
+        triggers: { type: array, in: body, description: "Complete list of trigger objects" }
+        actions: { type: array, in: body, description: "Complete list of action objects" }
+
+    delete_workflow:
+      method: DELETE
+      path: /api/workflows/{id}/
+      access: dangerous
+      description: >
+        Delete a workflow. Its triggers and actions are NOT deleted: they stay
+        as unattached objects (list_workflow_triggers, list_workflow_actions)
+        until the next update_workflow prunes them or you remove them with
+        delete_workflow_trigger and delete_workflow_action. Returns no content
+        (204).
+      params:
+        id: *p_id
+
+    list_workflow_triggers:
+      method: GET
+      path: /api/workflow_triggers/
+      access: read
+      description: "All workflow triggers of all workflows, paginated; fields as described in create_workflow."
+      params:
+        page: *p_page
+        page_size: *p_page_size
+
+    get_workflow_trigger:
+      method: GET
+      path: /api/workflow_triggers/{id}/
+      access: read
+      description: "One workflow trigger; fields as described in create_workflow."
+      params:
+        id: *p_id
+
+    create_workflow_trigger:
+      method: POST
+      path: /api/workflow_triggers/
+      access: admin
+      description: >
+        Create a standalone workflow trigger; attach it by listing it in a
+        workflow's triggers (update_workflow) right away: any update_workflow
+        deletes triggers that belong to no workflow. A consumption trigger
+        needs filter_filename, filter_path or filter_mailrule. type: 1
+        consumption started, 2
+        document added, 3 document updated, 4 scheduled, 5 manual. Further
+        fields as described in create_workflow.
+      params:
+        type: { type: integer, in: body, required: true, description: "1-5" }
+        sources: { type: array, in: body, description: "1 folder, 2 API, 3 mail, 4 web UI" }
+        filter_filename: { type: string, in: body }
+        filter_path: { type: string, in: body }
+        filter_mailrule: { type: integer, in: body }
+        match: { type: string, in: body }
+        matching_algorithm: { type: integer, in: body }
+        is_insensitive: { type: boolean, in: body }
+        filter_has_tags: { type: array, in: body }
+        filter_has_all_tags: { type: array, in: body }
+        filter_has_not_tags: { type: array, in: body }
+        filter_has_correspondent: { type: integer, in: body }
+        filter_has_any_correspondents: { type: array, in: body }
+        filter_has_not_correspondents: { type: array, in: body }
+        filter_has_document_type: { type: integer, in: body }
+        filter_has_any_document_types: { type: array, in: body }
+        filter_has_not_document_types: { type: array, in: body }
+        filter_has_storage_path: { type: integer, in: body }
+        filter_has_any_storage_paths: { type: array, in: body }
+        filter_has_not_storage_paths: { type: array, in: body }
+        filter_custom_field_query: { type: string, in: body }
+        schedule_date_field: { type: string, in: body, description: "added, created, modified, custom_field" }
+        schedule_date_custom_field: { type: integer, in: body }
+        schedule_offset_days: { type: integer, in: body }
+        schedule_is_recurring: { type: boolean, in: body }
+        schedule_recurring_interval_days: { type: integer, in: body }
+
+    update_workflow_trigger:
+      method: PATCH
+      path: /api/workflow_triggers/{id}/
+      access: admin
+      description: "Change a workflow trigger; only the given fields change (list fields replace their list). Fields as in create_workflow_trigger."
+      params:
+        id: *p_id
+        type: { type: integer, in: body }
+        sources: { type: array, in: body }
+        filter_filename: { type: string, in: body }
+        filter_path: { type: string, in: body }
+        filter_mailrule: { type: integer, in: body }
+        match: { type: string, in: body }
+        matching_algorithm: { type: integer, in: body }
+        is_insensitive: { type: boolean, in: body }
+        filter_has_tags: { type: array, in: body }
+        filter_has_all_tags: { type: array, in: body }
+        filter_has_not_tags: { type: array, in: body }
+        filter_has_correspondent: { type: integer, in: body }
+        filter_has_any_correspondents: { type: array, in: body }
+        filter_has_not_correspondents: { type: array, in: body }
+        filter_has_document_type: { type: integer, in: body }
+        filter_has_any_document_types: { type: array, in: body }
+        filter_has_not_document_types: { type: array, in: body }
+        filter_has_storage_path: { type: integer, in: body }
+        filter_has_any_storage_paths: { type: array, in: body }
+        filter_has_not_storage_paths: { type: array, in: body }
+        filter_custom_field_query: { type: string, in: body }
+        schedule_date_field: { type: string, in: body }
+        schedule_date_custom_field: { type: integer, in: body }
+        schedule_offset_days: { type: integer, in: body }
+        schedule_is_recurring: { type: boolean, in: body }
+        schedule_recurring_interval_days: { type: integer, in: body }
+
+    delete_workflow_trigger:
+      method: DELETE
+      path: /api/workflow_triggers/{id}/
+      access: dangerous
+      description: "Delete a workflow trigger. Returns no content (204)."
+      params:
+        id: *p_id
+
+    list_workflow_actions:
+      method: GET
+      path: /api/workflow_actions/
+      access: read
+      description: "All workflow actions of all workflows, paginated; fields as described in create_workflow. Webhook headers and PDF passwords are masked."
+      params:
+        page: *p_page
+        page_size: *p_page_size
+      response:
+        redact:
+          - "$.results[*].webhook.headers"
+          - "$.results[*].passwords"
+
+    get_workflow_action:
+      method: GET
+      path: /api/workflow_actions/{id}/
+      access: read
+      description: "One workflow action; fields as described in create_workflow. Webhook headers and PDF passwords are masked."
+      params:
+        id: *p_id
+      response:
+        redact:
+          - "$.webhook.headers"
+          - "$.passwords"
+
+    create_workflow_action:
+      method: POST
+      path: /api/workflow_actions/
+      access: admin
+      description: >
+        Create a standalone workflow action; attach it by listing it in a
+        workflow's actions (update_workflow) right away: any update_workflow
+        deletes actions that belong to no workflow. type: 1 assignment, 2
+        removal, 3 email, 4 webhook, 5 password removal (passwords required),
+        6 move to trash, 7 remote OCR, 8 apply AI suggestions. Fields per
+        type as described in create_workflow; email and webhook are nested
+        objects. Webhook headers and passwords come back masked.
+      response:
+        redact:
+          - "$.webhook.headers"
+          - "$.passwords"
+      params:
+        type: { type: integer, in: body, required: true, description: "1-8" }
+        assign_title: { type: string, in: body }
+        assign_tags: { type: array, in: body }
+        assign_correspondent: { type: integer, in: body }
+        assign_document_type: { type: integer, in: body }
+        assign_storage_path: { type: integer, in: body }
+        assign_owner: { type: integer, in: body }
+        assign_view_users: { type: array, in: body }
+        assign_view_groups: { type: array, in: body }
+        assign_change_users: { type: array, in: body }
+        assign_change_groups: { type: array, in: body }
+        assign_custom_fields: { type: array, in: body }
+        assign_custom_fields_values: { type: object, in: body }
+        remove_all_tags: { type: boolean, in: body }
+        remove_tags: { type: array, in: body }
+        remove_all_correspondents: { type: boolean, in: body }
+        remove_correspondents: { type: array, in: body }
+        remove_all_document_types: { type: boolean, in: body }
+        remove_document_types: { type: array, in: body }
+        remove_all_storage_paths: { type: boolean, in: body }
+        remove_storage_paths: { type: array, in: body }
+        remove_all_custom_fields: { type: boolean, in: body }
+        remove_custom_fields: { type: array, in: body }
+        remove_all_owners: { type: boolean, in: body }
+        remove_owners: { type: array, in: body }
+        remove_all_permissions: { type: boolean, in: body }
+        remove_view_users: { type: array, in: body }
+        remove_view_groups: { type: array, in: body }
+        remove_change_users: { type: array, in: body }
+        remove_change_groups: { type: array, in: body }
+        email: { type: object, in: body, description: "{subject, body, to, include_document}" }
+        webhook: { type: object, in: body, description: "{url, use_params, as_json, params, body, headers, include_document}" }
+        passwords: { type: array, in: body, description: "PDF passwords to try" }
+        ai_suggestion_fields: { type: array, in: body }
+        ai_create_missing: { type: boolean, in: body }
+        ai_overwrite_existing: { type: boolean, in: body }
+
+    update_workflow_action:
+      method: PATCH
+      path: /api/workflow_actions/{id}/
+      access: admin
+      description: >
+        Change a workflow action; only the given fields change (list fields
+        replace their list). Webhook headers and passwords read back masked:
+        send the real values when changing webhook or passwords. Fields as
+        in create_workflow_action.
+      response:
+        redact:
+          - "$.webhook.headers"
+          - "$.passwords"
+      params:
+        id: *p_id
+        type: { type: integer, in: body }
+        assign_title: { type: string, in: body }
+        assign_tags: { type: array, in: body }
+        assign_correspondent: { type: integer, in: body }
+        assign_document_type: { type: integer, in: body }
+        assign_storage_path: { type: integer, in: body }
+        assign_owner: { type: integer, in: body }
+        assign_view_users: { type: array, in: body }
+        assign_view_groups: { type: array, in: body }
+        assign_change_users: { type: array, in: body }
+        assign_change_groups: { type: array, in: body }
+        assign_custom_fields: { type: array, in: body }
+        assign_custom_fields_values: { type: object, in: body }
+        remove_all_tags: { type: boolean, in: body }
+        remove_tags: { type: array, in: body }
+        remove_all_correspondents: { type: boolean, in: body }
+        remove_correspondents: { type: array, in: body }
+        remove_all_document_types: { type: boolean, in: body }
+        remove_document_types: { type: array, in: body }
+        remove_all_storage_paths: { type: boolean, in: body }
+        remove_storage_paths: { type: array, in: body }
+        remove_all_custom_fields: { type: boolean, in: body }
+        remove_custom_fields: { type: array, in: body }
+        remove_all_owners: { type: boolean, in: body }
+        remove_owners: { type: array, in: body }
+        remove_all_permissions: { type: boolean, in: body }
+        remove_view_users: { type: array, in: body }
+        remove_view_groups: { type: array, in: body }
+        remove_change_users: { type: array, in: body }
+        remove_change_groups: { type: array, in: body }
+        email: { type: object, in: body }
+        webhook: { type: object, in: body }
+        passwords: { type: array, in: body }
+        ai_suggestion_fields: { type: array, in: body }
+        ai_create_missing: { type: boolean, in: body }
+        ai_overwrite_existing: { type: boolean, in: body }
+
+    delete_workflow_action:
+      method: DELETE
+      path: /api/workflow_actions/{id}/
+      access: dangerous
+      description: "Delete a workflow action. Returns no content (204)."
+      params:
+        id: *p_id
+
+    # =========================================================================
+    # Mail -- accounts, rules, processed mail
+    # =========================================================================
+
+    list_mail_accounts:
+      method: GET
+      path: /api/mail_accounts/
+      access: read
+      description: >
+        IMAP accounts Paperless fetches documents from, paginated. Each: id,
+        name, imap_server, imap_port, imap_security (1 none, 2 SSL, 3
+        STARTTLS), username, password (always "**********"), character_set,
+        is_token, account_type (1 IMAP, 2 Gmail OAuth, 3 Outlook OAuth),
+        expiration (OAuth token), owner, user_can_change.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        full_perms: *p_full_perms
+
+    get_mail_account:
+      method: GET
+      path: /api/mail_accounts/{id}/
+      access: read
+      description: "One mail account; the password reads as \"**********\"."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_mail_account:
+      method: POST
+      path: /api/mail_accounts/
+      access: write
+      description: >
+        Add an IMAP account. imap_security: 1 none, 2 SSL (port 993,
+        default), 3 STARTTLS (port 143). character_set default UTF-8.
+        account_type 1 = IMAP with password (OAuth accounts are created
+        through the web UI). Check the settings with test_mail_account
+        first. Mail is fetched on the server's schedule (every 10 minutes by
+        default) or with process_mail_account; mail rules decide what is
+        consumed.
+      params:
+        name: { type: string, in: body, required: true }
+        imap_server: { type: string, in: body, required: true, description: "e.g. imap.example.com" }
+        imap_port: { type: integer, in: body, required: true }
+        imap_security: { type: integer, in: body, description: "1 none, 2 SSL, 3 STARTTLS" }
+        username: { type: string, in: body, required: true }
+        password: { type: string, in: body, required: true }
+        character_set: { type: string, in: body }
+        is_token: { type: boolean, in: body, description: "true = password is an OAuth/app token" }
+        account_type: { type: integer, in: body, description: "1 IMAP" }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_mail_account:
+      method: PATCH
+      path: /api/mail_accounts/{id}/
+      access: write
+      description: >
+        Change a mail account; only the given fields change. Sending the
+        masked password "**********" (or leaving it out) keeps the stored
+        one.
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        imap_server: { type: string, in: body }
+        imap_port: { type: integer, in: body }
+        imap_security: { type: integer, in: body, description: "1 none, 2 SSL, 3 STARTTLS" }
+        username: { type: string, in: body }
+        password: { type: string, in: body }
+        character_set: { type: string, in: body }
+        is_token: { type: boolean, in: body }
+        account_type: { type: integer, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_mail_account:
+      method: DELETE
+      path: /api/mail_accounts/{id}/
+      access: dangerous
+      description: "Delete a mail account and its mail rules. Returns no content (204)."
+      params:
+        id: *p_id
+
+    test_mail_account:
+      method: POST
+      path: /api/mail_accounts/test/
+      access: read
+      description: >
+        Try to log in to an IMAP server with the given settings without
+        saving anything. Returns {success: true}, or 400 "Unable to connect
+        to server". To test a stored account pass its id with the masked
+        password "**********" and the stored settings.
+      params:
+        id: { type: integer, in: body, description: "Existing account id (optional)" }
+        imap_server: { type: string, in: body, required: true }
+        imap_port: { type: integer, in: body, required: true }
+        imap_security: { type: integer, in: body, description: "1 none, 2 SSL, 3 STARTTLS" }
+        username: { type: string, in: body, required: true }
+        password: { type: string, in: body, required: true }
+        character_set: { type: string, in: body }
+        is_token: { type: boolean, in: body }
+        account_type: { type: integer, in: body }
+
+    process_mail_account:
+      method: POST
+      path: /api/mail_accounts/{id}/process/
+      access: write
+      description: >
+        Fetch and process new mail of one account now (queued in the
+        background; the account's mail rules decide what happens to each
+        message). Returns {result: "OK"}.
+      params:
+        id: *p_id
+
+    list_mail_rules:
+      method: GET
+      path: /api/mail_rules/
+      access: read
+      description: >
+        Mail rules in processing order, paginated. Each: id, name, account,
+        enabled, folder, filter_from, filter_to, filter_subject, filter_body,
+        filter_attachment_filename_include/exclude, maximum_age (days),
+        action, action_parameter, assign_title_from, assign_tags,
+        assign_correspondent_from, assign_correspondent, assign_document_type,
+        assign_owner_from_rule, order, attachment_type, consumption_scope,
+        pdf_layout, stop_processing, owner. Codes in create_mail_rule.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        full_perms: *p_full_perms
+
+    get_mail_rule:
+      method: GET
+      path: /api/mail_rules/{id}/
+      access: read
+      description: "One mail rule; codes as described in create_mail_rule."
+      params:
+        id: *p_id
+        full_perms: *p_full_perms
+
+    create_mail_rule:
+      method: POST
+      path: /api/mail_rules/
+      access: write
+      description: >
+        Create a rule that decides which mails of an account are consumed.
+        folder: IMAP folder (default INBOX; nested folders with the server's
+        separator, e.g. INBOX.Invoices). Filters (all optional,
+        case-insensitive substring unless noted): filter_from, filter_to,
+        filter_subject, filter_body, filter_attachment_filename_include /
+        _exclude (globs like '*.pdf'), maximum_age in days (default 30).
+        action after processing: 1 delete, 2 move to folder action_parameter,
+        3 mark read, 4 flag, 5 add the IMAP tag/label action_parameter
+        (default 3). assign_title_from: 1 subject, 2 attachment file name, 3
+        none. assign_correspondent_from: 1 nothing, 2 mail address, 3 name, 4
+        assign_correspondent (id). assign_tags (ids), assign_document_type
+        (id), assign_owner_from_rule (default true). attachment_type: 1 only
+        regular attachments, 2 also inline ones. consumption_scope: 1
+        attachments only, 2 whole mail as .eml, 3 both. pdf_layout for mail
+        bodies: 0 default, 1 text then HTML, 2 HTML then text, 3 HTML only, 4
+        text only. order: position; stop_processing=true skips later rules
+        for a matched mail.
+      params:
+        name: { type: string, in: body, required: true }
+        account: { type: integer, in: body, required: true, description: "Mail account id" }
+        enabled: { type: boolean, in: body }
+        folder: { type: string, in: body }
+        filter_from: { type: string, in: body }
+        filter_to: { type: string, in: body }
+        filter_subject: { type: string, in: body }
+        filter_body: { type: string, in: body }
+        filter_attachment_filename_include: { type: string, in: body }
+        filter_attachment_filename_exclude: { type: string, in: body }
+        maximum_age: { type: integer, in: body, description: "Days" }
+        action: { type: integer, in: body, description: "1 delete, 2 move, 3 mark read, 4 flag, 5 tag" }
+        action_parameter: { type: string, in: body, description: "Folder or tag for action 2 or 5" }
+        assign_title_from: { type: integer, in: body }
+        assign_tags: { type: array, in: body }
+        assign_correspondent_from: { type: integer, in: body }
+        assign_correspondent: { type: integer, in: body }
+        assign_document_type: { type: integer, in: body }
+        assign_owner_from_rule: { type: boolean, in: body }
+        order: { type: integer, in: body }
+        attachment_type: { type: integer, in: body }
+        consumption_scope: { type: integer, in: body }
+        pdf_layout: { type: integer, in: body }
+        stop_processing: { type: boolean, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    update_mail_rule:
+      method: PATCH
+      path: /api/mail_rules/{id}/
+      access: write
+      description: "Change a mail rule; only the given fields change (assign_tags replaces the list). Codes as in create_mail_rule."
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        account: { type: integer, in: body }
+        enabled: { type: boolean, in: body }
+        folder: { type: string, in: body }
+        filter_from: { type: string, in: body }
+        filter_to: { type: string, in: body }
+        filter_subject: { type: string, in: body }
+        filter_body: { type: string, in: body }
+        filter_attachment_filename_include: { type: string, in: body }
+        filter_attachment_filename_exclude: { type: string, in: body }
+        maximum_age: { type: integer, in: body }
+        action: { type: integer, in: body }
+        action_parameter: { type: string, in: body }
+        assign_title_from: { type: integer, in: body }
+        assign_tags: { type: array, in: body }
+        assign_correspondent_from: { type: integer, in: body }
+        assign_correspondent: { type: integer, in: body }
+        assign_document_type: { type: integer, in: body }
+        assign_owner_from_rule: { type: boolean, in: body }
+        order: { type: integer, in: body }
+        attachment_type: { type: integer, in: body }
+        consumption_scope: { type: integer, in: body }
+        pdf_layout: { type: integer, in: body }
+        stop_processing: { type: boolean, in: body }
+        owner: *p_owner
+        set_permissions: *p_set_permissions
+
+    delete_mail_rule:
+      method: DELETE
+      path: /api/mail_rules/{id}/
+      access: dangerous
+      description: "Delete a mail rule. Returns no content (204)."
+      params:
+        id: *p_id
+
+    list_processed_mails:
+      method: GET
+      path: /api/processed_mail/
+      access: read
+      description: >
+        Log of mails the mail rules have handled, newest first, paginated.
+        Each: id, owner, rule, folder, uid, subject, received, processed,
+        status (SUCCESS or FAILED), error (traceback when FAILED). Filters:
+        rule (id), status. Deleting entries lets Paperless process those
+        mails again.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        rule: { type: integer, in: query, description: "Mail rule id" }
+        status: { type: string, in: query }
+
+    get_processed_mail:
+      method: GET
+      path: /api/processed_mail/{id}/
+      access: read
+      description: "One processed mail entry with subject, received, processed, status and error."
+      params:
+        id: *p_id
+
+    delete_processed_mails:
+      method: POST
+      path: /api/processed_mail/bulk_delete/
+      access: dangerous
+      description: >
+        Delete processed-mail log entries by id, so the mails get processed
+        again on the next fetch. Rejects the whole request if one id may not
+        be deleted. Returns {result: "OK", deleted_mail_ids}.
+      params:
+        mail_ids: { type: array, in: body, required: true, description: "Processed mail ids" }
+
+    # =========================================================================
+    # Tasks
+    # =========================================================================
+
+    list_tasks:
+      method: GET
+      path: /api/tasks/
+      access: read
+      description: >
+        Background tasks, newest first, paginated. Each: id, task_id (Celery
+        UUID, as returned by upload_document), task_type (consume_file,
+        train_classifier, sanity_check, index_optimize, mail_fetch,
+        llm_index, empty_trash, check_workflows, bulk_update,
+        reprocess_document, build_share_link, bulk_delete,
+        apply_ai_suggestions), trigger_source (scheduled, web_ui, api_upload,
+        folder_consume, email_consume, system, manual), status (pending,
+        started, success, failure, revoked), date_created, date_started,
+        date_done, duration_seconds, wait_time_seconds, input_data (e.g.
+        filename), result_data (document_id, duplicate_of, reason,
+        error_message), related_document_ids, acknowledged, owner. Non-staff
+        users see their own and system tasks. Filters: task_id, task_type,
+        trigger_source, status (one value each), is_complete, acknowledged,
+        name (file name or task type contains), result (text, or a document
+        id), date_created_after / _before (ISO datetime). ordering:
+        date_created, date_done, status, task_type, duration_seconds,
+        wait_time_seconds.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        task_id: { type: string, in: query, description: "Celery task UUID" }
+        task_type: { type: string, in: query }
+        trigger_source: { type: string, in: query }
+        status: { type: string, in: query, description: "pending, started, success, failure, revoked" }
+        is_complete: { type: boolean, in: query }
+        acknowledged: { type: boolean, in: query }
+        name: { type: string, in: query }
+        result: { type: string, in: query }
+        date_created_after: { type: string, in: query, description: "ISO datetime" }
+        date_created_before: { type: string, in: query, description: "ISO datetime" }
+
+    get_task:
+      method: GET
+      path: /api/tasks/{id}/
+      access: read
+      description: "One task by its numeric id (not the Celery UUID; use list_tasks with task_id for that). Fields as in list_tasks."
+      params:
+        id: *p_id
+
+    list_active_tasks:
+      method: GET
+      path: /api/tasks/active/
+      access: read
+      description: "Pending and running tasks, newest first, at most 50, not paginated. Fields as in list_tasks."
+      params: {}
+      pagination: none
+
+    get_task_summary:
+      method: GET
+      path: /api/tasks/summary/
+      access: read
+      description: >
+        Statistics per task_type over the last days (default 30, 1-365):
+        [{task_type, total_count, pending_count, success_count,
+        failure_count, avg_duration_seconds, avg_wait_time_seconds, last_run,
+        last_success, last_failure}].
+      params:
+        days: { type: integer, in: query, description: "1-365, default 30" }
+      pagination: none
+
+    get_task_status_counts:
+      method: GET
+      path: /api/tasks/status_counts/
+      access: read
+      description: >
+        Task counts {all, needs_attention (failure or revoked), in_progress
+        (pending or started), completed (success)}, narrowed by the same
+        filters as list_tasks except status and is_complete.
+      params:
+        task_type: { type: string, in: query }
+        trigger_source: { type: string, in: query }
+        acknowledged: { type: boolean, in: query }
+        date_created_after: { type: string, in: query, description: "ISO datetime" }
+        date_created_before: { type: string, in: query, description: "ISO datetime" }
+      pagination: none
+
+    acknowledge_tasks:
+      method: POST
+      path: /api/tasks/acknowledge/
+      access: write
+      description: >
+        Mark tasks as acknowledged (dismissed in the web UI). Pass tasks
+        (numeric task ids) or all=true for every visible unacknowledged
+        task, not both. Returns {result: <number changed>}.
+      params:
+        tasks: { type: array, in: body, description: "Numeric task ids" }
+        all: { type: boolean, in: body }
+
+    run_task:
+      method: POST
+      path: /api/tasks/run/
+      access: admin
+      description: >
+        Start a maintenance task now (superuser only). task_type:
+        train_classifier (retrain automatic matching), sanity_check (check
+        files and checksums), llm_index (update the AI index). Returns
+        {task_id}; other types answer 400.
+      params:
+        task_type: { type: string, in: body, required: true, description: "train_classifier, sanity_check, llm_index" }
+
+    # =========================================================================
+    # Users, groups and own profile
+    # =========================================================================
+
+    list_users:
+      method: GET
+      path: /api/users/
+      access: read
+      description: >
+        Users sorted by username, paginated (needs the view_user
+        permission). Each: id, username, email, password ("**********"),
+        first_name, last_name, date_joined, is_staff, is_active,
+        is_superuser, groups (ids), user_permissions (codenames),
+        inherited_permissions (from groups), is_mfa_enabled. Filters:
+        username__icontains, username__iexact, username__istartswith.
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        username__icontains: { type: string, in: query }
+        username__iexact: { type: string, in: query }
+        username__istartswith: { type: string, in: query }
+
+    get_user:
+      method: GET
+      path: /api/users/{id}/
+      access: read
+      description: "One user with groups, user_permissions and inherited_permissions."
+      params:
+        id: *p_id
+
+    create_user:
+      method: POST
+      path: /api/users/
+      access: admin
+      description: >
+        Create a user. user_permissions are Django codenames such as
+        view_document, add_document, change_document, delete_document,
+        view_tag, add_tag, view_correspondent, view_mailaccount,
+        view_workflow, view_uisettings; groups are group ids (their
+        permissions are inherited). Only a superuser may set is_superuser or
+        is_staff. Without password the user cannot sign in with a password.
+      params:
+        username: { type: string, in: body, required: true }
+        email: { type: string, in: body }
+        password: { type: string, in: body }
+        first_name: { type: string, in: body }
+        last_name: { type: string, in: body }
+        is_active: { type: boolean, in: body }
+        is_staff: { type: boolean, in: body }
+        is_superuser: { type: boolean, in: body }
+        groups: { type: array, in: body, description: "Group ids" }
+        user_permissions: { type: array, in: body, description: "Permission codenames" }
+
+    update_user:
+      method: PATCH
+      path: /api/users/{id}/
+      access: admin
+      description: >
+        Change a user; only the given fields change (groups and
+        user_permissions replace their lists). A password of "**********" is
+        ignored. Superusers can only be changed by superusers.
+      params:
+        id: *p_id
+        username: { type: string, in: body }
+        email: { type: string, in: body }
+        password: { type: string, in: body }
+        first_name: { type: string, in: body }
+        last_name: { type: string, in: body }
+        is_active: { type: boolean, in: body }
+        is_staff: { type: boolean, in: body }
+        is_superuser: { type: boolean, in: body }
+        groups: { type: array, in: body }
+        user_permissions: { type: array, in: body }
+
+    delete_user:
+      method: DELETE
+      path: /api/users/{id}/
+      access: dangerous
+      description: "Delete a user. Objects the user owned remain without owner or are removed as the server's cascade rules decide. Returns no content (204)."
+      params:
+        id: *p_id
+
+    list_groups:
+      method: GET
+      path: /api/groups/
+      access: read
+      description: "Groups sorted by name, paginated: id, name, permissions (codenames). Filters: name__icontains, name__iexact, name__istartswith."
+      params:
+        page: *p_page
+        page_size: *p_page_size
+        ordering: { type: string, in: query }
+        name__icontains: *p_name_icontains
+        name__iexact: *p_name_iexact
+        name__istartswith: *p_name_istartswith
+
+    get_group:
+      method: GET
+      path: /api/groups/{id}/
+      access: read
+      description: "One group with its permission codenames."
+      params:
+        id: *p_id
+
+    create_group:
+      method: POST
+      path: /api/groups/
+      access: admin
+      description: "Create a group. permissions: list of Django codenames (view_document, change_document, view_tag, ...); members get them through their groups list."
+      params:
+        name: { type: string, in: body, required: true }
+        permissions: { type: array, in: body, required: true, description: "Permission codenames" }
+
+    update_group:
+      method: PATCH
+      path: /api/groups/{id}/
+      access: admin
+      description: "Change a group; permissions replaces the list."
+      params:
+        id: *p_id
+        name: { type: string, in: body }
+        permissions: { type: array, in: body }
+
+    delete_group:
+      method: DELETE
+      path: /api/groups/{id}/
+      access: dangerous
+      description: "Delete a group; members lose its permissions. Returns no content (204)."
+      params:
+        id: *p_id
+
+    get_profile:
+      method: GET
+      path: /api/profile/
+      access: read
+      description: >
+        The account the token belongs to: email, first_name, last_name,
+        password ("**********"), auth_token (masked), social_accounts [{id,
+        provider, name}],
+        has_usable_password, is_mfa_enabled. For the user id, username,
+        superuser flag and effective permissions use get_ui_settings.
+      params: {}
+      response:
+        redact:
+          - "$.auth_token"
+
+    update_profile:
+      method: PATCH
+      path: /api/profile/
+      access: write
+      description: >
+        Change e-mail address and name of the account the token belongs to.
+        The password is left out on purpose. Returns the profile like
+        get_profile (token masked).
+      params:
+        email: { type: string, in: body }
+        first_name: { type: string, in: body }
+        last_name: { type: string, in: body }
+      response:
+        redact:
+          - "$.auth_token"
+
+    # =========================================================================
+    # System, statistics and configuration
+    # =========================================================================
+
+    get_statistics:
+      method: GET
+      path: /api/statistics/
+      access: read
+      description: >
+        Counts over the documents the user may see: documents_total,
+        documents_inbox, inbox_tags (ids), document_file_type_counts
+        [{mime_type, mime_type_count}], character_count, tag_count,
+        correspondent_count, document_type_count, storage_path_count,
+        current_asn (highest ASN).
+      params: {}
+
+    get_ui_settings:
+      method: GET
+      path: /api/ui_settings/
+      access: read
+      description: >
+        Current user and server features: user {id, username, is_staff,
+        is_superuser, groups}, permissions (effective codenames like
+        view_document), settings with the web UI preferences plus server
+        facts: version (server version), trash_delay (days), auditlog_enabled,
+        email_enabled, ai_enabled, remote_ocr {configured, mode},
+        app_title. Use it to check what the token may do before writing.
+      params: {}
+
+    get_system_status:
+      method: GET
+      path: /api/status/
+      access: admin
+      description: >
+        Health of the installation (needs admin or system-status
+        permission): pngx_version, server_os, install_type, storage {total,
+        available} in bytes, database {type, url, status, error,
+        migration_status}, tasks {redis_status, celery_status, index_status,
+        index_last_modified, classifier_status, classifier_last_trained,
+        sanity_check_status, sanity_check_last_run, llmindex_status,
+        llmindex_last_modified, the matching *_error texts, summary}. Status
+        values are OK, ERROR or WARNING.
+      params: {}
+
+    get_remote_version:
+      method: GET
+      path: /api/remote_version/
+      access: read
+      description: >
+        Newest Paperless-ngx release on GitHub and whether it is newer than
+        the running server: {version, update_available}. The server asks
+        GitHub (cached for 15 minutes); version "0.0.0" means the lookup
+        failed.
+      params: {}
+
+    list_logs:
+      method: GET
+      path: /api/logs/
+      access: admin
+      description: "Names of the server log files that exist: some of paperless, mail, celery. Needs admin permission."
+      params: {}
+      pagination: none
+
+    get_log:
+      method: GET
+      path: /api/logs/{id}/
+      access: admin
+      description: >
+        Lines of a server log file (needs admin permission). id: paperless,
+        mail or celery. limit=N returns only the last N lines; without it the
+        whole file, which can be large.
+      params:
+        id: { type: string, in: path, required: true, description: "paperless, mail or celery" }
+        limit: { type: integer, in: query, description: "Last N lines" }
+      pagination: none
+
+    get_config:
+      method: GET
+      path: /api/config/
+      access: admin
+      description: >
+        Server settings stored in the database (a list with one object, id
+        1). Each value null means the environment setting applies;
+        externally_configured_variables lists PAPERLESS_* variables set in
+        the environment. API keys read as "**********". Fields as in
+        update_config.
+      params: {}
+      pagination: none
+
+    update_config:
+      method: PATCH
+      path: /api/config/{id}/
+      access: admin
+      description: >
+        Change server settings (id is always 1); only the given fields
+        change, null returns a field to the environment default. OCR:
+        output_type (pdf, pdfa, pdfa-1, pdfa-2, pdfa-3), pages, language
+        (Tesseract codes like 'deu+eng'), mode (auto, force, redo, off),
+        archive_file_generation (auto, always, never), image_dpi,
+        unpaper_clean (clean, clean-final, none), deskew, rotate_pages,
+        rotate_pages_threshold, max_image_pixels, color_conversion_strategy
+        (LeaveColorUnchanged, RGB, UseDeviceIndependentColor, Gray, CMYK),
+        user_args (JSON object of extra OCRmyPDF arguments). Branding:
+        app_title. Barcodes: barcodes_enabled, barcode_enable_tiff_support,
+        barcode_string, barcode_retain_split_pages, barcode_enable_asn,
+        barcode_asn_prefix, barcode_upscale, barcode_dpi, barcode_max_pages,
+        barcode_enable_tag, barcode_tag_mapping (JSON object regex ->
+        tag), barcode_tag_split, barcode_store_values. Remote OCR:
+        remote_ocr_engine (azureai), remote_ocr_endpoint,
+        remote_ocr_api_key, remote_ocr_mode (always, workflow_only). AI:
+        ai_enabled, llm_backend (openai-like, ollama), llm_model,
+        llm_endpoint, llm_api_key, llm_output_language,
+        llm_request_timeout, llm_context_size, llm_embedding_backend
+        (openai-like, huggingface, ollama), llm_embedding_model,
+        llm_embedding_endpoint, llm_embedding_api_key,
+        llm_embedding_chunk_size. Changing embedding settings rebuilds the AI
+        index in the background. Sending "**********" for an API key keeps
+        the stored key.
+      params:
+        id: { type: integer, in: path, required: true, default: 1, description: "Always 1" }
+        output_type: { type: string, in: body }
+        pages: { type: integer, in: body }
+        language: { type: string, in: body }
+        mode: { type: string, in: body }
+        archive_file_generation: { type: string, in: body }
+        image_dpi: { type: integer, in: body }
+        unpaper_clean: { type: string, in: body }
+        deskew: { type: boolean, in: body }
+        rotate_pages: { type: boolean, in: body }
+        rotate_pages_threshold: { type: number, in: body }
+        max_image_pixels: { type: number, in: body }
+        color_conversion_strategy: { type: string, in: body }
+        user_args: { type: object, in: body }
+        app_title: { type: string, in: body }
+        barcodes_enabled: { type: boolean, in: body }
+        barcode_enable_tiff_support: { type: boolean, in: body }
+        barcode_string: { type: string, in: body }
+        barcode_retain_split_pages: { type: boolean, in: body }
+        barcode_enable_asn: { type: boolean, in: body }
+        barcode_asn_prefix: { type: string, in: body }
+        barcode_upscale: { type: number, in: body }
+        barcode_dpi: { type: integer, in: body }
+        barcode_max_pages: { type: integer, in: body }
+        barcode_enable_tag: { type: boolean, in: body }
+        barcode_tag_mapping: { type: object, in: body }
+        barcode_tag_split: { type: boolean, in: body }
+        barcode_store_values: { type: boolean, in: body }
+        remote_ocr_engine: { type: string, in: body }
+        remote_ocr_endpoint: { type: string, in: body }
+        remote_ocr_api_key: { type: string, in: body }
+        remote_ocr_mode: { type: string, in: body }
+        ai_enabled: { type: boolean, in: body }
+        llm_backend: { type: string, in: body }
+        llm_model: { type: string, in: body }
+        llm_endpoint: { type: string, in: body }
+        llm_api_key: { type: string, in: body }
+        llm_output_language: { type: string, in: body }
+        llm_request_timeout: { type: integer, in: body }
+        llm_context_size: { type: integer, in: body }
+        llm_embedding_backend: { type: string, in: body }
+        llm_embedding_model: { type: string, in: body }
+        llm_embedding_endpoint: { type: string, in: body }
+        llm_embedding_api_key: { type: string, in: body }
+        llm_embedding_chunk_size: { type: integer, in: body }
+
+  examples:
+    - name: "Find invoices and download one"
+      description: "Resolve a document type by name, list matching documents of this year, download the newest"
+      code: |
+        const types = await api.list_document_types({ name__iexact: "Invoice" });
+        if (types.count === 0) return "no document type named Invoice";
+        const docs = await api.list_documents({
+          document_type__id: types.results[0].id,
+          created__gte: "2026-01-01",
+          ordering: "-created",
+          fields: "id,title,created,correspondent",
+        });
+        if (docs.count === 0) return "no invoices this year";
+        const file = await api.download_document({ id: docs.results[0].id });
+        return { total: docs.count, newest: docs.results[0], file };
+
+    - name: "Full-text search"
+      description: "Search the index with the advanced syntax and return ranked hits with highlights"
+      code: |
+        const hits = await api.search_documents({
+          query: 'correspondent:"acme corp" AND created:[2025 to 2026] NOT tag:paid',
+          fields: "id,title,created,tags",
+          page_size: 10,
+        });
+        return hits.results.map(d => ({
+          id: d.id, title: d.title, created: d.created,
+          score: d.__search_hit__ && d.__search_hit__.score,
+        }));
+
+    - name: "Upload and check the consumption task"
+      description: "Upload a PDF from a URL with a title and one tag, then look up the task by its UUID"
+      code: |
+        const taskId = await api.upload_document({
+          document: "https://example.com/files/contract.pdf",
+          title: "Service contract",
+          tags: 4,
+        });
+        const tasks = await api.list_tasks({ task_id: taskId });
+        const t = tasks.results[0];
+        return { taskId, status: t ? t.status : "queued", documents: t ? t.related_document_ids : [] };
+
+    - name: "Process the inbox"
+      description: "Tag all inbox documents of one correspondent as reviewed and remove their inbox tags in one bulk call"
+      code: |
+        const inbox = await api.get_statistics();
+        const reviewed = await api.list_tags({ name__iexact: "reviewed" });
+        if (reviewed.count === 0) return "create the tag 'reviewed' first";
+        const result = await api.edit_documents_bulk({
+          all: true,
+          filters: { is_in_inbox: "true", correspondent__id: "12" },
+          method: "modify_tags",
+          parameters: { add_tags: [reviewed.results[0].id], remove_tags: inbox.inbox_tags || [] },
+        });
+        return result;
+
+  coverage:
+    endpoints: 137
+    total_endpoints: 166
+    percentage: 83
+    focus: >
+      Paperless-ngx REST API v10: documents (filters, full-text search,
+      upload, download, file versions, notes, bulk edit, merge, rotate, PDF
+      editing, AI chat), tags (nested, inbox tags), correspondents, document
+      types, storage paths, custom fields, saved views, workflows (triggers,
+      actions), mail (accounts, rules, processed mail), share links (bundles),
+      trash, tasks, users and groups, statistics and system status.
+    missing: >
+      Password sign-in and token endpoints, token regeneration (would revoke
+      the token in use), two-factor (TOTP) setup and removal, social account
+      links, mail OAuth callback, writing web UI settings, OpenAPI schema
+      views, the headless authentication API, the websocket status feed,
+      PUT variants of all objects (PATCH is covered), deleting the server
+      configuration, the deprecated per-document e-mail endpoint.
+    last_reviewed: "2026-12-08"
+
+  setup:
+    credential_steps:
+      - "Sign in to the Paperless-ngx web UI with the account the agent should act as. For read-mostly use create a separate user with only view permissions (and change permissions where it should edit), and share the objects it needs with it."
+      - "Open the user menu (top right), choose My Profile, and click the circular-arrow button next to API Auth Token to create the token. Clicking it again replaces the token and revokes the old one."
+      - "Copy the token and put it into the ToolMesh .env as CREDENTIAL_PAPERLESS_NGX_TOKEN. Alternatively an administrator can create tokens in the Django admin (/admin/ > Auth Token > Tokens)."
+      - "Add the backends.yaml entry with the origin of your instance and restart ToolMesh."
+    env_var: CREDENTIAL_PAPERLESS_NGX_TOKEN
+    backends_yaml: |
+      - name: paperless-ngx
+        transport: rest
+        dadl: paperless-ngx.dadl
+        url: "https://paperless.example.com"
+    required_scopes:
+      - "API token of a Paperless-ngx user (tokens have no scopes and carry the user's global and object permissions)"
+      - "Global permission view_document plus view_* for the objects to read (tags, correspondents, document types, ...)"
+    optional_scopes:
+      - "add_document for uploads, change_* and delete_* for writes"
+      - "Superuser or admin permissions for users, groups, logs, system status, server configuration and run_task"
+      - "auditlog view_logentry for get_document_history"
+    docs_url: "https://docs.paperless-ngx.com/api/#authorization"
+    notes: >
+      Set url to the origin of your instance, including the sub path if
+      Paperless runs under one (PAPERLESS_FORCE_SCRIPT_NAME, e.g.
+      https://example.com/paperless), without /api. The file pins API
+      version 10 via the Accept header and needs Paperless-ngx 3.0 or later
+      (written against 3.5.1); older servers answer 406. Paperless tokens do
+      not expire. AI suggestions and document chat need the AI features
+      configured on the server; document history needs the audit log
+      (enabled by default); e-mailing documents needs PAPERLESS_EMAIL_*
+      settings. Uploads are fetched from a URL or a ToolMesh tm-blob handle
+      and sent as multipart; the upload takes a single tag id.
