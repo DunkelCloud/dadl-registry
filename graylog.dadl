@@ -70,7 +70,7 @@
 # - Index sets control retention, rotation, and sharding. Each stream maps to one index set.
 # - The "Default Stream" (id: "000000000000000000000001") cannot be deleted.
 
-spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 
 credits:
   - "Dunkel Cloud GmbH -- maintainer"
@@ -90,6 +90,10 @@ backend:
     type: basic
     username_credential: graylog_token
     password_credential: graylog_token_password  # literal value "token" -- set in credential store
+
+  health:
+    tool: get_system
+    expect_path: "$.lifecycle"
 
   defaults:
     headers:
@@ -2928,6 +2932,7 @@ backend:
   composites:
 
     aggregate_by_field:
+      access: read
       description: >
         Top-N values for a single field within a time window. Returns
         [{key, count}] sorted desc. Server-side replacement for the
@@ -2970,6 +2975,7 @@ backend:
           .map(row => ({ key: row.key[0], count: row.values?.[0]?.value || 0 }));
 
     aggregate_pivot:
+      access: read
       description: >
         Multi-dimensional pivot (e.g. source x level). row_fields and
         column_fields are arrays of field names. Returns flat array of
@@ -3029,6 +3035,7 @@ backend:
         return out;
 
     histogram_grouped:
+      access: read
       description: >
         Time-series histogram, optionally grouped by a field. interval is a
         Graylog timeunit: {quantity}{unit} with unit one of s m h d w M y --
@@ -3091,6 +3098,7 @@ backend:
           }));
 
     field_stats:
+      access: read
       description: "count, min, max, mean, cardinality for a numeric field. Replaces the removed _stats endpoints."
       params:
         query:      { type: string, default: "*" }
@@ -3124,6 +3132,7 @@ backend:
         return out;
 
     search_messages_compact:
+      access: read
       description: >
         Search returning only {ts, src, lvl, msg} per message -- ~80 bytes/msg
         instead of ~500. Name further message fields in "fields" to get them as
@@ -3181,6 +3190,7 @@ backend:
         };
 
     incident_window:
+      access: read
       description: >
         Forensic snapshot for a service-incident window. Returns
         {window, pivot_source_level, top_errors, baseline_pivot}.
