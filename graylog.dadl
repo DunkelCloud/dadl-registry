@@ -54,6 +54,12 @@
 #   with the SPA shell (HTML, HTTP 200). It is therefore not surfaced as a tool; an
 #   earlier revision blamed a base_url without /api, which was a misdiagnosis. For
 #   "which sources are sending, and how much", use aggregate_by_field(field: "source").
+# - Graylog 7.x: this file targets 6.x. Compared with the server sources from 6.1.16 to
+#   7.2.3, no path or method used here was removed or changed, and the Views/Search request
+#   classes behind all composites are identical. Four tools do not work on 7.0 and later:
+#   create_stream, create_event_definition, create_event_notification and
+#   install_content_pack. 7.0 expects their body as {"entity": {...}, "share_request": {...}},
+#   6.x expects it flat. 7.0 also rejects unknown JSON properties that 6.x ignored.
 # - Search results are limited to 10,000 by default (Elasticsearch result window).
 # - Pagination uses offset/limit pattern. Response includes "total" for total count.
 # - Stream filtering in search: use filter param "streams:STREAM_ID" to scope queries.
@@ -64,19 +70,19 @@
 # - Index sets control retention, rotation, and sharding. Each stream maps to one index set.
 # - The "Default Stream" (id: "000000000000000000000001") cannot be deleted.
 
-spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 
 credits:
   - "Dunkel Cloud GmbH -- maintainer"
 
 source_name: "Graylog REST API"
 source_url: "https://go2docs.graylog.org/current/setting_up_graylog/rest_api.html"
-date: "2026-08-04"
+date: "2026-12-24"
 
 backend:
   name: graylog
   type: rest
-  version: "1.1"
+  version: "1.2"
   # base_url intentionally omitted -- self-hosted, provided via backends.yaml
   description: "Graylog REST API -- log search (Views/Search + legacy universal), streams, pipelines, inputs, alerts, events, dashboards, users, roles, sidecars, index management, and cluster administration. Targets Graylog 6.x."
 
@@ -84,6 +90,10 @@ backend:
     type: basic
     username_credential: graylog_token
     password_credential: graylog_token_password  # literal value "token" -- set in credential store
+
+  health:
+    tool: get_system
+    expect_path: "$.lifecycle"
 
   defaults:
     headers:
@@ -488,10 +498,19 @@ backend:
       method: POST
       path: /streams/{streamId}/testMatch
       access: read
-      description: "Test if a message would match the rules of a stream."
+      description: >
+        Test if a message would match the rules of a stream. Nothing is stored or routed.
+        The message must carry an "_id" (any non-empty string); without it Graylog answers
+        HTTP 500 "message id cannot be null". "timestamp" is optional (default: now), but if
+        given it must be an ISO 8601 string with milliseconds and time zone, e.g.
+        "2026-12-24T10:00:00.000Z" -- without the milliseconds, in the
+        "yyyy-MM-dd HH:mm:ss.SSS" form of search results or as a number it is HTTP 500 too.
+        Example message: {"_id": "test-1", "timestamp": "2026-12-24T10:00:00.000Z",
+        "source": "web01", "message": "login failed"}.
+        Returns {matches, rules}, where rules maps each stream rule ID to true or false.
       params:
         streamId: { type: string, in: path, required: true }
-        message: { type: object, in: body, required: true, description: "Message object with fields to test" }
+        message: { type: object, in: body, required: true, description: "Message fields by name. '_id' is required; 'timestamp' only as ISO 8601 with milliseconds and time zone; add every field the stream rules check" }
       response:
         result_path: "$"
       pagination: none
@@ -1070,15 +1089,16 @@ backend:
       access: write
       description: >
         Create an event definition. config contains the condition type and parameters.
-        notification_settings controls which notifications fire.
+        notification_settings controls which notifications fire. Check the definition with
+        validate_event_definition first, it takes the same parameters.
       params:
         title: { type: string, in: body, required: true }
-        description: { type: string, in: body }
+        description: { type: string, in: body, required: true, description: "May be empty" }
         priority: { type: integer, in: body, default: 2, description: "1=low, 2=normal, 3=high" }
         config: { type: object, in: body, required: true, description: "Event condition configuration" }
         field_spec: { type: object, in: body }
-        key_spec: { type: array, in: body }
-        notification_settings: { type: object, in: body }
+        key_spec: { type: array, in: body, required: true, description: "Names of field_spec fields that form the event key; [] for none" }
+        notification_settings: { type: object, in: body, required: true, description: "{grace_period_ms, backlog_size}, e.g. {\"grace_period_ms\": 300000, \"backlog_size\": 0}" }
         notifications: { type: array, in: body, description: "Array of notification references" }
         alert: { type: boolean, in: body, default: false }
       response:
@@ -1127,10 +1147,23 @@ backend:
       method: POST
       path: /events/definitions/validate
       access: read
-      description: "Validate an event definition without creating it."
+      description: >
+        Validate an event definition without creating it. Takes the same parameters as
+        create_event_definition; Graylog rejects an incomplete definition with HTTP 400
+        "Missing required properties". Returns {failed, errors, error_context}: an invalid
+        config is HTTP 200 with failed=true, so check failed, not the status. Graylog checks
+        only config here; title, field_spec and key_spec are checked on create.
       params:
+        id: { type: string, in: body, default: "000000000000000000000000", description: "ID of the existing definition when validating a change to it. Graylog looks this ID up and fails without one, so keep the default (an ID that does not exist) for a new definition" }
         title: { type: string, in: body, required: true }
-        config: { type: object, in: body, required: true }
+        description: { type: string, in: body, required: true, description: "May be empty" }
+        priority: { type: integer, in: body, default: 2, description: "1=low, 2=normal, 3=high" }
+        config: { type: object, in: body, required: true, description: "Event condition configuration" }
+        field_spec: { type: object, in: body }
+        key_spec: { type: array, in: body, required: true, description: "Names of field_spec fields that form the event key; [] for none" }
+        notification_settings: { type: object, in: body, required: true, description: "{grace_period_ms, backlog_size}, e.g. {\"grace_period_ms\": 300000, \"backlog_size\": 0}" }
+        notifications: { type: array, in: body, description: "Array of notification references" }
+        alert: { type: boolean, in: body, default: false }
       response:
         result_path: "$"
       pagination: none
@@ -2899,6 +2932,7 @@ backend:
   composites:
 
     aggregate_by_field:
+      access: read
       description: >
         Top-N values for a single field within a time window. Returns
         [{key, count}] sorted desc. Server-side replacement for the
@@ -2941,6 +2975,7 @@ backend:
           .map(row => ({ key: row.key[0], count: row.values?.[0]?.value || 0 }));
 
     aggregate_pivot:
+      access: read
       description: >
         Multi-dimensional pivot (e.g. source x level). row_fields and
         column_fields are arrays of field names. Returns flat array of
@@ -3000,6 +3035,7 @@ backend:
         return out;
 
     histogram_grouped:
+      access: read
       description: >
         Time-series histogram, optionally grouped by a field. interval is a
         Graylog timeunit: {quantity}{unit} with unit one of s m h d w M y --
@@ -3062,6 +3098,7 @@ backend:
           }));
 
     field_stats:
+      access: read
       description: "count, min, max, mean, cardinality for a numeric field. Replaces the removed _stats endpoints."
       params:
         query:      { type: string, default: "*" }
@@ -3095,9 +3132,13 @@ backend:
         return out;
 
     search_messages_compact:
+      access: read
       description: >
         Search returning only {ts, src, lvl, msg} per message -- ~80 bytes/msg
-        instead of ~500. Offset/limit pagination (Graylog's Views API does not
+        instead of ~500. Name further message fields in "fields" to get them as
+        a "fields" object per message; a field the message does not have is left
+        out. For all fields of a message use search_relative or get_message.
+        Offset/limit pagination (Graylog's Views API does not
         support search_after on the messages search-type). Pass the next_offset
         returned by the previous call to fetch the next page.
       params:
@@ -3106,11 +3147,14 @@ backend:
         limit:      { type: integer, default: 200 }
         offset:     { type: integer, default: 0 }
         streams:    { type: array,   default: [] }
+        fields:     { type: array,   default: [], description: "Names of additional message fields to return, e.g. [\"container_name\", \"facility\"]" }
       timeout: 60s
       depends_on: [views_search_sync]
       code: |
         const limit = params.limit || 200;
         const offset = params.offset || 0;
+        const base = ["timestamp", "source", "level", "message"];
+        const extra = (params.fields || []).filter(f => !base.includes(f));
         const body = {
           queries: [{
             id: "q",
@@ -3122,7 +3166,7 @@ backend:
             search_types: [{
               id: "st", type: "messages",
               limit: limit, offset: offset,
-              fields: ["timestamp", "source", "level", "message"],
+              fields: base.concat(extra),
               sort: [{ field: "timestamp", order: "DESC" }],
             }],
           }],
@@ -3138,12 +3182,15 @@ backend:
             src: m.message.source,
             lvl: m.message.level,
             msg: m.message.message,
+            ...(extra.length ? { fields: Object.fromEntries(
+              extra.filter(f => m.message[f] !== undefined).map(f => [f, m.message[f]])) } : {}),
           })),
           next_offset: (msgs.length === limit && (total == null || nextOffset < total)) ? nextOffset : null,
           total: total,
         };
 
     incident_window:
+      access: read
       description: >
         Forensic snapshot for a service-incident window. Returns
         {window, pivot_source_level, top_errors, baseline_pivot}.
