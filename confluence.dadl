@@ -1,0 +1,1185 @@
+# confluence.dadl -- Confluence Cloud REST API for ToolMesh
+# Spaces, pages, blog posts and folders, search with CQL, comments,
+# attachments, labels, tasks and the version history of Confluence Cloud.
+# For issues, boards and sprints use jira.dadl; the same Atlassian
+# account and API token can serve both.
+#
+# Domain Notes for LLM consumers:
+# - CLOUD ONLY: this file is written for Confluence Cloud (*.atlassian.net).
+#   Confluence Data Center has another API.
+# - AUTH: Basic auth with the account's e-mail address and an API token. The
+#   token acts as that account: it sees and may do exactly what the account
+#   may, and is shown as author. OAuth 2.0 (3LO) is not modeled.
+# - EXPIRED TOKEN: Confluence treats a wrong or expired token as an anonymous
+#   request. There is no 401: get_current_user answers 403 "caller cannot
+#   access Confluence", v2 tools answer 404 for spaces and pages that exist.
+#   Check an unexpected 404 with confluence_health().
+# - TWO API VERSIONS: REST v2 (/wiki/api/v2) wherever it has the function,
+#   REST v1 (/wiki/rest/api) for what v2 lacks: CQL search, creating and
+#   changing spaces, moving, copying and restoring pages, uploading files,
+#   changing labels, templates, page views.
+# - IDS: pages, spaces, comments and folders have numeric ids, sent as
+#   strings. A page id is the number in its web address
+#   (/wiki/spaces/DOCS/pages/123456/Title). v2 tools want the numeric id of a
+#   space, v1 tools and CQL its key (DOCS): list_spaces with keys translates.
+# - PAGE FORMAT: a page body can be read and written as storage format (XHTML
+#   with Atlassian elements) or as Atlassian Document Format (ADF, a JSON tree
+#   packed into a string). This file uses storage by default, because
+#     * a page read as storage and written back unchanged stays identical,
+#       macros, panels, task lists, status lozenges and expands included,
+#     * it is smaller than ADF (about a third less on a mixed page), and
+#     * a passage can be found and replaced as plain text, which
+#       edit_page_text does.
+#   ADF (body-format=atlas_doc_format) is worth it only for programs that
+#   build documents as trees. A few elements of the new editor have no storage
+#   element of their own and appear there as <ac:adf-extension>: keep such
+#   blocks as they are. view and export_view give finished HTML for reading,
+#   not for writing back. On write, representation wiki takes Jira-style wiki
+#   markup and converts it. Markdown is not understood.
+# - STORAGE FORMAT in short: <h2>, <p>, <strong>, <em>, <code>, <ul><li>,
+#   <ol><li>, <table><tbody><tr><th>/<td>, <a href="...">. Code block:
+#     <ac:structured-macro ac:name="code"><ac:parameter
+#     ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[ls
+#     -l]]></ac:plain-text-body></ac:structured-macro>
+#   Panel: ac:name="info" (note, warning, tip) with
+#   <ac:rich-text-body><p>...</p></ac:rich-text-body>. Link to a page:
+#   <ac:link><ri:page ri:content-title="Title" /><ac:plain-text-link-body>
+#   <![CDATA[text]]></ac:plain-text-link-body></ac:link>. Attached image:
+#   <ac:image><ri:attachment ri:filename="a.png" /></ac:image>. Mention:
+#   <ac:link><ri:user ri:account-id="..." /></ac:link>. Check box:
+#   <ac:task-list><ac:task><ac:task-id>1</ac:task-id><ac:task-status>
+#   incomplete</ac:task-status><ac:task-body><span>text</span></ac:task-body>
+#   </ac:task></ac:task-list>; without ac:task-id it is shown but never
+#   listed by list_tasks. Escape & < > in text.
+#   Malformed markup is not refused: Confluence repairs it silently, so check
+#   the result of a larger write.
+# - LOST UPDATES: update_page replaces the whole body and needs the next
+#   version number (version.number of the page you read, plus 1). If somebody
+#   saved in between, Confluence refuses with 409 "Version must be
+#   incremented": read the page again, apply the change to the new text and
+#   repeat. Never raise the number just to get past the 409.
+# - PAGE SIZE: bodies come whole, there is no paging inside a page, and long
+#   pages have several hundred kilobytes. Lists and searches leave the body
+#   out. Read a page once, and in code return only the part you need. The
+#   format styled_view embeds all style sheets (over 100 KB for any page);
+#   do not use it.
+# - LISTS: up to 250 entries per page (limit). If there are more, the answer
+#   has next_cursor: repeat the call with cursor. Without next_cursor it was
+#   the last page.
+# - SEARCH: search_content takes CQL (Confluence Query Language). The index
+#   follows writes with a delay of up to some minutes: check a page you just
+#   wrote with get_page, not with a search.
+# - ANSWERS ARE TRIMMED: null fields, avatars and internal links are left
+#   out. Every page, comment, attachment and space with a web address has it
+#   complete in url.
+# - ERRORS: v2 {errors: [{status, code, title, detail}]}, v1 {statusCode,
+#   message}. 404 also means "no permission to see it". A duplicate title in
+#   a space is a 400.
+# - RATE LIMITS: Atlassian charges points per hour and limits bursts. A
+#   refused call is a 429, with Retry-After in seconds. Reads, PUT and
+#   DELETE are repeated with exponential backoff; POST is not repeated, so a
+#   429 there reaches the caller, nothing was changed and the call can be
+#   sent again.
+# - Written against Atlassian's OpenAPI documents for Confluence v1 and v2
+#   (2026-12) and verified against a live Atlassian Cloud site (2026-12).
+
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+
+requires:
+  features: [composites, file_url, array_query]
+
+credits:
+  - "Dunkel Cloud GmbH -- maintainer"
+
+source_name: "Confluence Cloud REST API"
+source_url: "https://developer.atlassian.com/cloud/confluence/rest/v2/intro/"
+date: "2026-12-27"
+
+_anchors:
+  page_id: &p_page_id { type: string, in: path, required: true, description: "Page id" }
+  blogpost_id: &p_blogpost_id { type: string, in: path, required: true, description: "Blog post id" }
+  comment_id: &p_comment_id { type: string, in: path, required: true, description: "Comment id" }
+  cursor: &p_cursor { type: string, in: query, description: "next_cursor of the previous answer; leave out for the first page" }
+  limit: &p_limit { type: integer, in: query, description: "Entries per page, 1-250 (default 25)" }
+  list_format: &p_list_format { type: string, in: query, description: "storage or atlas_doc_format = include the bodies (large); without it the bodies are left out" }
+  comment_format: &p_comment_format { type: string, in: query, default: storage, description: "storage (default) or atlas_doc_format" }
+  body: &p_body { type: object, in: body, required: true, description: "{\"representation\": \"storage\", \"value\": \"<p>text</p>\"}; representation also wiki or atlas_doc_format (value is then a JSON string)" }
+  version: &p_version { type: object, in: body, required: true, description: "{\"number\": <current version + 1>, \"message\": \"what changed\"}" }
+  cursor_paging: &pg_cursor
+    strategy: cursor
+    request:
+      cursor_param: cursor
+      limit_param: limit
+      limit_default: 25
+    response:
+      next_cursor: "$.next_cursor"
+    behavior: expose
+    max_pages: 100
+  errors_v1: &errors_v1
+    format: json
+    message_path: "$.message"
+    code_path: "$.statusCode"
+    retry_on: [429, 500, 502, 503, 504]
+    terminal: [400, 401, 403, 404, 405, 409, 410, 413, 415]
+    retry_strategy:
+      max_retries: 4
+      backoff: exponential
+      initial_delay: 2s
+
+backend:
+  name: confluence
+  type: rest
+  version: "1.0"
+  description: "Confluence Cloud: search with CQL, read, create, edit, move, copy and restore pages with version check against lost updates, page tree, version history, blog posts, folders, spaces, footer and inline comments, attachments, labels, tasks, templates and page restrictions. Page bodies are in storage format (XHTML), which keeps macros; ADF is available as well."
+
+  # The same account and token can also serve jira.dadl, which reads them
+  # under its own names (jira_email, jira_api_token).
+  auth:
+    type: basic
+    username_credential: confluence_email
+    password_credential: confluence_api_token
+
+  # Needs no space permission and has no side effects. A wrong or expired
+  # token is a 403 here; on sites open to anonymous users the answer has no
+  # account id, therefore it is checked.
+  health:
+    tool: get_current_user
+    expect_path: "$.accountId"
+
+  defaults:
+    content_type: application/json
+    headers:
+      Accept: application/json
+      # Required for attachment uploads, ignored elsewhere.
+      X-Atlassian-Token: no-check
+    errors:
+      format: json
+      message_path: "$.errors[0].title"
+      code_path: "$.errors[0].code"
+      retry_on: [429, 500, 502, 503, 504]
+      terminal: [400, 401, 403, 404, 405, 409, 410, 413, 415]
+      retry_strategy:
+        max_retries: 4
+        backoff: exponential
+        initial_delay: 2s
+    # Turns _links into a complete url and next_cursor, and leaves out null
+    # fields, avatars and the expansion hints of v1.
+    response:
+      transform: >
+        (._links.base // "") as $base
+        | ([(._links.next // "") | capture("[?&]cursor=(?<c>[^&]+)")][0].c) as $next
+        | walk(if type == "object" then
+            (if (._links | type) == "object" and (._links.webui | type) == "string"
+             then .url = $base + ._links.webui else . end)
+            | del(._links, ._expandable, .ari, .base64EncodedAri, .profilePicture,
+                  .macroRenderedOutput, .ncsStepVersion, .friendlyWhen, .webuiLink,
+                  .downloadLink)
+            | (if .body == {} then del(.body) else . end)
+            | with_entries(select(.value != null))
+          else . end)
+        | if $next then .next_cursor = ($next | @urid) else . end
+
+  tools:
+
+    # =========================================================================
+    # Search
+    # =========================================================================
+
+    search_content:
+      method: GET
+      path: /wiki/rest/api/search
+      access: read
+      errors: *errors_v1
+      pagination: *pg_cursor
+      description: >
+        Search pages, blog posts, comments, attachments, folders and spaces
+        with CQL. Returns {results: [{id, type, status, title, space {key,
+        name}, excerpt, lastModified, url}], totalSize, next_cursor}. Examples:
+        text ~ "backup restore" AND type = page | title ~ "runbook*" AND space
+        = "DOCS" | label = "howto" AND lastmodified >= now("-7d") | ancestor =
+        123456 | creator = currentUser() ORDER BY created DESC | contributor =
+        "<accountId>" | type = attachment AND space in ("DOCS", "OPS").
+        Fields: text (title and body), title (= exact, ~ words, * wildcard at
+        the end), siteSearch (ranking of the search box), space, type (page,
+        blogpost, comment, attachment, folder, space), label, ancestor (all
+        levels below), parent (direct children), creator, contributor,
+        created, lastmodified. Quote keys and dates. The excerpt is the
+        passage that matches. A space found has no id, only its key. New and
+        changed content is found after a delay.
+      params:
+        cql: { type: string, in: query, required: true, description: "CQL query" }
+        limit: { type: integer, in: query, default: 25, description: "Results per page (default 25)" }
+        cursor: *p_cursor
+        excerpt: { type: string, in: query, default: highlight_unescaped, description: "highlight_unescaped (default, matching passage), indexed_unescaped (beginning of the text) or none" }
+        includeArchivedSpaces: { type: boolean, in: query, description: "true = also archived spaces" }
+      response:
+        transform: >
+          (._links.base // "") as $base
+          | ([(._links.next // "") | capture("[?&]cursor=(?<c>[^&]+)")][0].c) as $next
+          | {results: [.results[] | {
+                id: ((.content.id // .space.id) | if . then tostring else null end),
+                type: (.content.type // .entityType),
+                status: (.content.status // .space.status),
+                title: ((.title // "") | gsub("@@@(end)?hl@@@"; "")),
+                space: (if .space then {key: .space.key, name: .space.name}
+                        elif .resultGlobalContainer then
+                          {key: ((.resultGlobalContainer.displayUrl // "") | split("/") | last),
+                           name: .resultGlobalContainer.title}
+                        else null end),
+                excerpt: ((.excerpt // "") | gsub("@@@(end)?hl@@@"; "")),
+                lastModified: .lastModified,
+                url: (if .url then $base + .url else null end)
+              } | with_entries(select(.value != null and .value != ""))],
+             totalSize: .totalSize,
+             next_cursor: (if $next then ($next | @urid) else null end)}
+          | with_entries(select(.value != null))
+
+    search_users:
+      method: GET
+      path: /wiki/rest/api/search/user
+      access: read
+      errors: *errors_v1
+      description: >
+        Find users by name. cql uses the user fields only: user.fullname ~
+        "Alice" or user.accountid = "<accountId>". Returns {results:
+        [{accountId, displayName, email (if visible), accountType}],
+        totalSize}. The accountId is used in mentions, CQL and task filters.
+      params:
+        cql: { type: string, in: query, required: true, description: "e.g. user.fullname ~ \"Alice\"" }
+        start: { type: integer, in: query, description: "Index of the first result (default 0)" }
+        limit: { type: integer, in: query, description: "Results per page (default 25)" }
+      response:
+        transform: >
+          {results: [.results[] | .user | {accountId, displayName, email, accountType}
+             | with_entries(select(.value != null and .value != ""))], totalSize}
+
+    # =========================================================================
+    # Spaces
+    # =========================================================================
+
+    list_spaces:
+      method: GET
+      path: /wiki/api/v2/spaces
+      access: read
+      pagination: *pg_cursor
+      description: "Spaces the account can see: {results: [{id (numeric, for v2 tools), key (for CQL and v1 tools), name, type (global, personal ...), status, homepageId, createdAt, url}], next_cursor}. keys translates a space key into its id."
+      params:
+        keys: { type: array, in: query, description: "Only these space keys" }
+        ids: { type: array, in: query, description: "Only these space ids" }
+        type: { type: string, in: query, description: "global, collaboration, knowledge_base, personal" }
+        status: { type: string, in: query, description: "current, archived or trashed" }
+        labels: { type: array, in: query, description: "Only spaces with one of these labels" }
+        sort: { type: string, in: query, description: "id, key, name; -name reverses" }
+        description-format: { type: string, in: query, description: "plain = include the description" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    get_space:
+      method: GET
+      path: /wiki/api/v2/spaces/{id}
+      access: read
+      description: "One space by its numeric id: {id, key, name, type, status, description, homepageId, authorId, createdAt, url}. include-operations=true shows what the account may do there."
+      params:
+        id: { type: string, in: path, required: true, description: "Numeric space id (list_spaces)" }
+        description-format: { type: string, in: query, default: plain, description: "plain (default) or view" }
+        include-labels: { type: boolean, in: query, description: "true = add the labels" }
+        include-operations: { type: boolean, in: query, description: "true = add the operations the account may perform" }
+
+    create_space:
+      method: POST
+      path: /wiki/rest/api/space
+      access: admin
+      errors: *errors_v1
+      description: "Create a space with a home page (needs the site permission to create spaces). key: letters and digits, unique, cannot be changed later. Returns the space with its numeric id and homepage."
+      params:
+        key: { type: string, in: body, required: true, description: "Space key, e.g. DOCS" }
+        name: { type: string, in: body, required: true, description: "Name" }
+        description: { type: object, in: body, description: "{\"plain\": {\"value\": \"text\", \"representation\": \"plain\"}}" }
+      response:
+        transform: >
+          (._links.base // "") as $base
+          | {id: (.id | tostring), key, name, type, status, description: .description.plain.value,
+             homepageId: .homepage.id, url: ($base + (._links.webui // ("/spaces/" + .key)))}
+          | with_entries(select(.value != null))
+
+    update_space:
+      method: PUT
+      path: /wiki/rest/api/space/{spaceKey}
+      access: admin
+      errors: *errors_v1
+      description: "Change name, description or home page of a space (needs space admin rights). Fields left out stay as they are. Returns the space."
+      params:
+        spaceKey: { type: string, in: path, required: true, description: "Space key" }
+        name: { type: string, in: body, description: "Name" }
+        description: { type: object, in: body, description: "{\"plain\": {\"value\": \"text\", \"representation\": \"plain\"}}" }
+        homepage: { type: object, in: body, description: "{\"id\": \"<page id>\"}" }
+      response:
+        transform: >
+          (._links.base // "") as $base
+          | {id: (.id | tostring), key, name, type, status, description: .description.plain.value,
+             homepageId: .homepage.id, url: ($base + (._links.webui // ("/spaces/" + .key)))}
+          | with_entries(select(.value != null))
+
+    delete_space:
+      method: DELETE
+      path: /wiki/rest/api/space/{spaceKey}
+      access: dangerous
+      errors: *errors_v1
+      description: "Delete a space with all pages, blog posts, comments and files FOR GOOD: it does not go to the trash. Needs space admin rights. Runs in the background; returns {id} of a task for get_long_task."
+      params:
+        spaceKey: { type: string, in: path, required: true, description: "Space key" }
+
+    # =========================================================================
+    # Read pages and the page tree
+    # =========================================================================
+
+    list_pages:
+      method: GET
+      path: /wiki/api/v2/pages
+      access: read
+      pagination: *pg_cursor
+      description: "Pages across spaces, by exact title, space or id: {results: [{id, title, status, spaceId, parentId, parentType, authorId, createdAt, version {number, createdAt, authorId, message}, url}], next_cursor}. For words in title or text use search_content."
+      params:
+        title: { type: string, in: query, description: "Exact title" }
+        space-id: { type: array, in: query, description: "Only these numeric space ids" }
+        id: { type: array, in: query, description: "Only these page ids" }
+        status: { type: array, in: query, description: "current, archived, trashed, deleted (default current and archived)" }
+        sort: { type: string, in: query, description: "id, title, created-date, modified-date; -modified-date = newest first" }
+        body-format: *p_list_format
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_space_pages:
+      method: GET
+      path: /wiki/api/v2/spaces/{id}/pages
+      access: read
+      pagination: *pg_cursor
+      description: "Pages of one space, same entries as list_pages. depth=root gives only the pages at the top level (usually the home page)."
+      params:
+        id: { type: string, in: path, required: true, description: "Numeric space id" }
+        depth: { type: string, in: query, description: "all (default) or root" }
+        title: { type: string, in: query, description: "Exact title" }
+        status: { type: array, in: query, description: "current, archived, trashed, deleted" }
+        sort: { type: string, in: query, description: "id, title, created-date, modified-date; - reverses" }
+        body-format: *p_list_format
+        limit: *p_limit
+        cursor: *p_cursor
+
+    get_page:
+      method: GET
+      path: /wiki/api/v2/pages/{id}
+      access: read
+      description: >
+        One page with its complete body. Returns {id, title, status, spaceId,
+        parentId, parentType, position, authorId, ownerId, createdAt, version
+        {number, message, createdAt, authorId}, body {storage {value}}, url}.
+        Keep version.number: update_page needs it plus 1. body-format storage
+        (default) is the format for editing, view is HTML with macros
+        rendered, for reading. version=N gives an old version with its body.
+        status=["trashed"] finds a page in the trash, get-draft=true the
+        unpublished draft. Long pages are large: return only what you need
+        from your code.
+      params:
+        id: *p_page_id
+        body-format: { type: string, in: query, default: storage, description: "storage (default), atlas_doc_format, view, export_view" }
+        version: { type: integer, in: query, description: "Read this old version" }
+        get-draft: { type: boolean, in: query, description: "true = the unpublished draft" }
+        status: { type: array, in: query, description: "current, archived, trashed, draft ..." }
+        include-labels: { type: boolean, in: query, description: "true = add the labels" }
+        include-operations: { type: boolean, in: query, description: "true = add what the account may do with the page" }
+
+    list_page_children:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/direct-children
+      access: read
+      pagination: *pg_cursor
+      description: "Direct children of a page in tree order, folders, databases and whiteboards included: {results: [{id, type, title, status, childPosition}], next_cursor}."
+      params:
+        id: *p_page_id
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_page_descendants:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/descendants
+      access: read
+      pagination: *pg_cursor
+      description: "Everything below a page in tree order: {results: [{id, type, title, status, parentId, depth, childPosition, lastModified}], next_cursor}. depth limits the levels (1-5, default 2); go on with the deepest pages if the tree is deeper."
+      params:
+        id: *p_page_id
+        depth: { type: integer, in: query, description: "Levels below the page, 1-5 (default 2)" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_page_ancestors:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/ancestors
+      access: read
+      description: "Path to a page from the top: {results: [{id, type}]}, highest first, ids only."
+      params:
+        id: *p_page_id
+        limit: *p_limit
+
+    # =========================================================================
+    # Create, edit, move, copy, delete pages
+    # =========================================================================
+
+    create_page:
+      method: POST
+      path: /wiki/api/v2/pages
+      access: write
+      description: >
+        Create a page. body is {"representation": "storage", "value":
+        "<h2>Goal</h2><p>Text</p>"}. The title must be unique in the space
+        (otherwise 400). Without parentId the page is put below the home page
+        of the space. status=draft creates an unpublished draft. Returns the
+        page with id, version {number: 1} and url.
+      params:
+        spaceId: { type: string, in: body, required: true, description: "Numeric space id (list_spaces), not the key" }
+        title: { type: string, in: body, required: true, description: "Title, unique in the space" }
+        body: *p_body
+        parentId: { type: string, in: body, description: "Id of the parent page or folder" }
+        status: { type: string, in: body, default: current, description: "current (default) = published, draft" }
+        root-level: { type: boolean, in: query, description: "true = top level of the space, beside the home page; not together with parentId" }
+        private: { type: boolean, in: query, description: "true = only the account of the token can see and edit it" }
+
+    update_page:
+      method: PUT
+      path: /wiki/api/v2/pages/{page_id}
+      access: write
+      description: >
+        Replace title and body of a page; the body is the complete new text.
+        Read the page with get_page first and pass version {"number":
+        <version.number + 1>, "message": "what changed"}. If someone else
+        saved in between the call ends with 409 and nothing is overwritten:
+        read again and merge your change into the new text. title and body are
+        always required, also when unchanged. parentId moves the page within
+        the space. An unpublished draft of the page is merged with the new
+        text by Confluence. Returns the page. For a small change in a long
+        page edit_page_text is simpler. A page in the trash is restored by
+        this call too, with its old text: the body sent is ignored then.
+      params:
+        page_id: { type: string, in: path, required: true, description: "Page id" }
+        id: { type: string, in: body, required: true, description: "The same page id again; Confluence wants it in the body too" }
+        title: { type: string, in: body, required: true, description: "Title" }
+        body: *p_body
+        version: *p_version
+        status: { type: string, in: body, default: current, description: "current (default) or draft" }
+        parentId: { type: string, in: body, description: "New parent page or folder" }
+        ownerId: { type: string, in: body, description: "Account id of a new owner" }
+
+    update_page_title:
+      method: PUT
+      path: /wiki/api/v2/pages/{id}/title
+      access: write
+      description: "Rename a page without touching its body. No version number is needed; the version still goes up by one. Links in other pages follow. Returns the page without its body."
+      params:
+        id: *p_page_id
+        title: { type: string, in: body, required: true, description: "New title, unique in the space" }
+        status: { type: string, in: body, default: current, description: "current (default) or draft" }
+
+    move_page:
+      method: PUT
+      path: /wiki/rest/api/content/{pageId}/move/{position}/{targetId}
+      access: write
+      errors: *errors_v1
+      description: "Move a page with everything below it, also to another space. position append makes it a child of the target page, before and after put it next to the target under the same parent. With a top-level page as target, before and after make it a top-level page, which the web page tree does not show. Returns {pageId}."
+      params:
+        pageId: { type: string, in: path, required: true, description: "Page to move" }
+        position: { type: string, in: path, required: true, description: "append, before or after" }
+        targetId: { type: string, in: path, required: true, description: "Target page id" }
+
+    copy_page:
+      method: POST
+      path: /wiki/rest/api/content/{id}/copy
+      access: write
+      errors: *errors_v1
+      description: "Copy one page without its children. destination is {\"type\": \"parent_page\", \"value\": \"<page id>\"} (new child of that page), {\"type\": \"space\", \"value\": \"<space key>\"} or {\"type\": \"existing_page\", ...}, which OVERWRITES that page. Comments and history are not copied. Returns {id, title, status, space, url} of the copy."
+      params:
+        id: *p_page_id
+        destination: { type: object, in: body, required: true, description: "{type, value}, see description" }
+        pageTitle: { type: string, in: body, description: "Title of the copy; must be free in the target space" }
+        copyAttachments: { type: boolean, in: body, default: true, description: "Copy the files too (default true)" }
+        copyLabels: { type: boolean, in: body, default: true, description: "Copy the labels (default true)" }
+        copyProperties: { type: boolean, in: body, default: true, description: "Copy the content properties, e.g. page width (default true)" }
+        copyPermissions: { type: boolean, in: body, description: "true = copy the restrictions (default false)" }
+        copyCustomContents: { type: boolean, in: body, description: "true = copy app content (default false)" }
+      response:
+        transform: >
+          (._links.base // "") as $base
+          | {id, title, status, space: {id: (.space.id | tostring), key: .space.key, name: .space.name},
+             version: .version.number, url: ($base + (._links.webui // ""))}
+          | with_entries(select(.value != null))
+
+    copy_page_tree:
+      method: POST
+      path: /wiki/rest/api/content/{id}/pagehierarchy/copy
+      access: write
+      errors: *errors_v1
+      description: "Copy a page with everything below it under another page. Titles must be unique in a space: within the same space give titleOptions {\"prefix\": \"Copy of \"} or {\"search\": \"2026\", \"replace\": \"2027\"}. Runs in the background; returns {id} of a task for get_long_task."
+      params:
+        id: *p_page_id
+        destinationPageId: { type: string, in: body, required: true, description: "Page the copy is put under" }
+        titleOptions: { type: object, in: body, description: "{prefix} or {search, replace}" }
+        copyDescendants: { type: boolean, in: body, default: true, description: "false = only the page itself" }
+        copyAttachments: { type: boolean, in: body, default: true, description: "Copy the files too (default true)" }
+        copyLabels: { type: boolean, in: body, default: true, description: "Copy the labels (default true)" }
+        copyProperties: { type: boolean, in: body, default: true, description: "Copy the content properties (default true)" }
+        copyPermissions: { type: boolean, in: body, description: "true = copy the restrictions" }
+
+    delete_page:
+      method: DELETE
+      path: /wiki/api/v2/pages/{id}
+      access: dangerous
+      description: >
+        Move a page to the trash of its space, where it can be restored. Its
+        children stay and move up to its parent. purge=true deletes a page
+        that is ALREADY in the trash for good (space admin rights); draft=true
+        discards an unpublished draft for good. Returns nothing.
+      params:
+        id: *p_page_id
+        purge: { type: boolean, in: query, description: "true = delete a trashed page for good" }
+        draft: { type: boolean, in: query, description: "true = discard a draft" }
+
+    get_long_task:
+      method: GET
+      path: /wiki/rest/api/longtask/{id}
+      access: read
+      errors: *errors_v1
+      description: "State of a background task (copy_page_tree, delete_space): {id, finished, successful, percentageComplete, status, errors, additionalDetails {destinationId ...}}."
+      params:
+        id: { type: string, in: path, required: true, description: "Task id" }
+
+    # =========================================================================
+    # Version history
+    # =========================================================================
+
+    list_page_versions:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/versions
+      access: read
+      pagination: *pg_cursor
+      description: "Versions of a page, newest first: {results: [{number, message, minorEdit, authorId, createdAt, page {id, title}}], next_cursor}. Read the text of one with get_page and version=N. get_users turns the authorIds into names."
+      params:
+        id: *p_page_id
+        sort: { type: string, in: query, description: "-modified-date (default) or modified-date" }
+        body-format: *p_list_format
+        limit: *p_limit
+        cursor: *p_cursor
+
+    restore_page_version:
+      method: POST
+      path: /wiki/rest/api/content/{id}/version
+      access: write
+      errors: *errors_v1
+      description: "Make an old version of a page the current one. The old text is saved as a NEW version, nothing of the history is lost. Returns {number, message, when, by} of the new version."
+      params:
+        id: *p_page_id
+        params: { type: object, in: body, required: true, description: "{\"versionNumber\": 3, \"message\": \"why\", \"restoreTitle\": true}; versionNumber and message are required" }
+        operationKey: { type: string, in: body, default: restore, description: "Always restore" }
+      response:
+        transform: "{number, message, when, by: {accountId: .by.accountId, displayName: .by.displayName}}"
+
+    # =========================================================================
+    # Blog posts
+    # =========================================================================
+
+    list_blogposts:
+      method: GET
+      path: /wiki/api/v2/blogposts
+      access: read
+      pagination: *pg_cursor
+      description: "Blog posts across spaces: {results: [{id, title, status, spaceId, authorId, createdAt, version, url}], next_cursor}. sort=-created-date gives the newest first."
+      params:
+        space-id: { type: array, in: query, description: "Only these numeric space ids" }
+        title: { type: string, in: query, description: "Exact title" }
+        status: { type: array, in: query, description: "current (default), trashed, deleted" }
+        sort: { type: string, in: query, description: "id, created-date, modified-date; - reverses" }
+        body-format: *p_list_format
+        limit: *p_limit
+        cursor: *p_cursor
+
+    get_blogpost:
+      method: GET
+      path: /wiki/api/v2/blogposts/{id}
+      access: read
+      description: "One blog post with its body: {id, title, status, spaceId, authorId, createdAt, version {number}, body {storage {value}}, url}. version=N reads an old version."
+      params:
+        id: *p_blogpost_id
+        body-format: { type: string, in: query, default: storage, description: "storage (default), atlas_doc_format, view, export_view" }
+        version: { type: integer, in: query, description: "Read this old version" }
+        get-draft: { type: boolean, in: query, description: "true = the unpublished draft" }
+        include-labels: { type: boolean, in: query, description: "true = add the labels" }
+
+    create_blogpost:
+      method: POST
+      path: /wiki/api/v2/blogposts
+      access: write
+      description: "Publish a blog post in a space (status=draft: only save it). body as in create_page. Watchers of the space are notified. Returns the post with id and url."
+      params:
+        spaceId: { type: string, in: body, required: true, description: "Numeric space id" }
+        title: { type: string, in: body, required: true, description: "Title, unique in the space per day" }
+        body: *p_body
+        status: { type: string, in: body, default: current, description: "current (default) = published, draft" }
+
+    update_blogpost:
+      method: PUT
+      path: /wiki/api/v2/blogposts/{blogpost_id}
+      access: write
+      description: "Replace title and body of a blog post. Works like update_page: pass the version number you read plus 1, a 409 means somebody saved in between."
+      params:
+        blogpost_id: { type: string, in: path, required: true, description: "Blog post id" }
+        id: { type: string, in: body, required: true, description: "The same id again; Confluence wants it in the body too" }
+        title: { type: string, in: body, required: true, description: "Title" }
+        body: *p_body
+        version: *p_version
+        status: { type: string, in: body, default: current, description: "current (default) or draft" }
+
+    delete_blogpost:
+      method: DELETE
+      path: /wiki/api/v2/blogposts/{id}
+      access: dangerous
+      description: "Move a blog post to the trash; purge=true deletes one that is already in the trash for good. Returns nothing."
+      params:
+        id: *p_blogpost_id
+        purge: { type: boolean, in: query, description: "true = delete a trashed post for good" }
+        draft: { type: boolean, in: query, description: "true = discard a draft" }
+
+    # =========================================================================
+    # Folders
+    # =========================================================================
+
+    create_folder:
+      method: POST
+      path: /wiki/api/v2/folders
+      access: write
+      description: "Create a folder in the page tree. Pages are put into it with parentId = folder id. Returns {id, title, parentId, spaceId, url}."
+      params:
+        spaceId: { type: string, in: body, required: true, description: "Numeric space id" }
+        title: { type: string, in: body, required: true, description: "Title, unique in the space" }
+        parentId: { type: string, in: body, description: "Parent page or folder; without it the top level" }
+
+    get_folder:
+      method: GET
+      path: /wiki/api/v2/folders/{id}
+      access: read
+      description: "One folder: {id, title, parentId, parentType, spaceId, status, version, url}."
+      params:
+        id: { type: string, in: path, required: true, description: "Folder id" }
+
+    list_folder_children:
+      method: GET
+      path: /wiki/api/v2/folders/{id}/direct-children
+      access: read
+      pagination: *pg_cursor
+      description: "Direct children of a folder: {results: [{id, type, title, status, childPosition}], next_cursor}."
+      params:
+        id: { type: string, in: path, required: true, description: "Folder id" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    delete_folder:
+      method: DELETE
+      path: /wiki/api/v2/folders/{id}
+      access: dangerous
+      description: "Move a folder to the trash, where it can be restored. Returns nothing."
+      params:
+        id: { type: string, in: path, required: true, description: "Folder id" }
+
+    # =========================================================================
+    # Comments
+    # =========================================================================
+
+    list_comments:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/footer-comments
+      access: read
+      pagination: *pg_cursor
+      description: "Comments below a page (footer comments), without the replies: {results: [{id, pageId, version {number, authorId, createdAt}, body {storage {value}}, url}], next_cursor}. Replies: list_comment_replies. Comments attached to a passage: list_inline_comments."
+      params:
+        id: *p_page_id
+        body-format: *p_comment_format
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_blogpost_comments:
+      method: GET
+      path: /wiki/api/v2/blogposts/{id}/footer-comments
+      access: read
+      pagination: *pg_cursor
+      description: "Comments below a blog post, without the replies; entries as in list_comments with blogPostId."
+      params:
+        id: *p_blogpost_id
+        body-format: *p_comment_format
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_comment_replies:
+      method: GET
+      path: /wiki/api/v2/footer-comments/{id}/children
+      access: read
+      pagination: *pg_cursor
+      description: "Replies to a comment below a page, same entries as list_comments plus parentCommentId."
+      params:
+        id: *p_comment_id
+        body-format: *p_comment_format
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    create_comment:
+      method: POST
+      path: /wiki/api/v2/footer-comments
+      access: write
+      description: "Comment below a page or blog post, or reply to a comment. Give exactly one of pageId, blogPostId and parentCommentId. Returns the comment with id and url."
+      params:
+        pageId: { type: string, in: body, description: "Page to comment on" }
+        blogPostId: { type: string, in: body, description: "Blog post to comment on" }
+        parentCommentId: { type: string, in: body, description: "Comment to reply to" }
+        body: *p_body
+
+    update_comment:
+      method: PUT
+      path: /wiki/api/v2/footer-comments/{id}
+      access: write
+      description: "Replace the text of a comment below a page. version.number is the one you read plus 1. Returns the comment."
+      params:
+        id: *p_comment_id
+        version: *p_version
+        body: *p_body
+
+    delete_comment:
+      method: DELETE
+      path: /wiki/api/v2/footer-comments/{id}
+      access: dangerous
+      description: "Delete a comment below a page for good. Returns nothing."
+      params:
+        id: *p_comment_id
+
+    list_inline_comments:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/inline-comments
+      access: read
+      pagination: *pg_cursor
+      description: "Comments attached to a passage of a page, without the replies: {results: [{id, pageId, resolutionStatus (open, resolved, reopened, dangling = passage is gone), version, body {storage {value}}, properties {inlineOriginalSelection (the passage), inlineMarkerRef}, url}], next_cursor}."
+      params:
+        id: *p_page_id
+        resolution-status: { type: array, in: query, description: "Only these: open, reopened, resolved, dangling" }
+        body-format: *p_comment_format
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_inline_comment_replies:
+      method: GET
+      path: /wiki/api/v2/inline-comments/{id}/children
+      access: read
+      pagination: *pg_cursor
+      description: "Replies to an inline comment."
+      params:
+        id: *p_comment_id
+        body-format: *p_comment_format
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    create_inline_comment:
+      method: POST
+      path: /wiki/api/v2/inline-comments
+      access: write
+      description: >
+        Comment on a passage of a page, or reply to an inline comment. For a
+        new one give pageId (or blogPostId) and inlineCommentProperties
+        {"textSelection": "exact text", "textSelectionMatchCount": 1,
+        "textSelectionMatchIndex": 0}: the passage as visible text, how often
+        it occurs on the page, and which occurrence is meant (0-based). For a
+        reply only parentCommentId and body. Returns the comment.
+      params:
+        pageId: { type: string, in: body, description: "Page id (new comment)" }
+        blogPostId: { type: string, in: body, description: "Blog post id (new comment)" }
+        parentCommentId: { type: string, in: body, description: "Inline comment to reply to" }
+        inlineCommentProperties: { type: object, in: body, description: "{textSelection, textSelectionMatchCount, textSelectionMatchIndex}" }
+        body: *p_body
+
+    update_inline_comment:
+      method: PUT
+      path: /wiki/api/v2/inline-comments/{id}
+      access: write
+      description: "Resolve or reopen an inline comment (resolved=true or false), or change its text with body. version.number is the one you read plus 1. Returns the comment with resolutionStatus."
+      params:
+        id: *p_comment_id
+        version: *p_version
+        body: { type: object, in: body, description: "New text {representation, value}; leave out to only change the state" }
+        resolved: { type: boolean, in: body, description: "true = resolve, false = reopen" }
+
+    delete_inline_comment:
+      method: DELETE
+      path: /wiki/api/v2/inline-comments/{id}
+      access: dangerous
+      description: "Delete an inline comment for good. To close a discussion use update_inline_comment resolved=true. Returns nothing."
+      params:
+        id: *p_comment_id
+
+    # =========================================================================
+    # Attachments
+    # =========================================================================
+
+    list_page_attachments:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/attachments
+      access: read
+      pagination: *pg_cursor
+      description: "Files of a page: {results: [{id (att123456), title (file name), mediaType, fileSize, comment, pageId, version {number, createdAt, authorId}, url}], next_cursor}."
+      params:
+        id: *p_page_id
+        filename: { type: string, in: query, description: "Only the file with this exact name" }
+        mediaType: { type: string, in: query, description: "Only this media type, e.g. application/pdf" }
+        sort: { type: string, in: query, description: "created-date, -created-date, modified-date, -modified-date" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_blogpost_attachments:
+      method: GET
+      path: /wiki/api/v2/blogposts/{id}/attachments
+      access: read
+      pagination: *pg_cursor
+      description: "Files of a blog post; entries as in list_page_attachments with blogPostId."
+      params:
+        id: *p_blogpost_id
+        filename: { type: string, in: query, description: "Only the file with this exact name" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    get_attachment:
+      method: GET
+      path: /wiki/api/v2/attachments/{id}
+      access: read
+      description: "Data of one file, not the file itself: {id, title, mediaType, fileSize, comment, pageId or blogPostId, version, url}."
+      params:
+        id: { type: string, in: path, required: true, description: "Attachment id with its prefix, e.g. att123456" }
+        version: { type: integer, in: query, description: "Data of this old version" }
+        include-labels: { type: boolean, in: query, description: "true = add the labels" }
+
+    download_attachment:
+      method: GET
+      path: /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download
+      access: read
+      errors: *errors_v1
+      description: "Download a file of a page or blog post. Returns a temporary download URL."
+      params:
+        id: { type: string, in: path, required: true, description: "Id of the page or blog post the file belongs to" }
+        attachmentId: { type: string, in: path, required: true, description: "Attachment id, e.g. att123456" }
+        version: { type: integer, in: query, description: "Download this old version" }
+      response:
+        type: file_url
+        ttl: 1h
+
+    upload_attachment:
+      method: PUT
+      path: /wiki/rest/api/content/{id}/child/attachment
+      access: write
+      errors: *errors_v1
+      content_type: multipart/form-data
+      max_body_size: 100MB
+      description: >
+        Attach a file to a page or blog post. If the page has a file of the
+        same name, a new version of it is stored; otherwise the file is new.
+        Returns {results: [{id, title, mediaType, fileSize, version, comment,
+        url}]}. The file is not shown in the text by itself: add <ac:image>
+        <ri:attachment ri:filename="name.png" /></ac:image> or a link to the
+        body. The site limits the size (100 MB by default).
+      params:
+        id: { type: string, in: path, required: true, description: "Page or blog post id" }
+        file: { type: file_url, in: body, required: true, description: "URL of the file to attach" }
+        comment: { type: string, in: body, description: "Comment on this version" }
+        minorEdit: { type: string, in: body, default: "true", description: "\"true\" (default) = notify nobody, \"false\" = notify the watchers" }
+      response:
+        transform: >
+          (._links.base // "") as $base
+          | {results: [.results[] | {id, title, mediaType: .metadata.mediaType, fileSize: .extensions.fileSize,
+               version: .version.number, comment: .metadata.comment,
+               url: ($base + (._links.webui // ""))} | with_entries(select(.value != null))]}
+
+    delete_attachment:
+      method: DELETE
+      path: /wiki/api/v2/attachments/{id}
+      access: dangerous
+      description: "Move a file to the trash, where it can be restored; purge=true deletes one that is already in the trash for good. Returns nothing."
+      params:
+        id: { type: string, in: path, required: true, description: "Attachment id, e.g. att123456" }
+        purge: { type: boolean, in: query, description: "true = delete a trashed file for good" }
+
+    # =========================================================================
+    # Labels
+    # =========================================================================
+
+    list_page_labels:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/labels
+      access: read
+      pagination: *pg_cursor
+      description: "Labels of a page: {results: [{id, name, prefix (global, my, team)}], next_cursor}. Pages with a label are found with search_content: label = \"name\"."
+      params:
+        id: *p_page_id
+        prefix: { type: string, in: query, description: "Only global, my, team or system labels" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    list_space_content_labels:
+      method: GET
+      path: /wiki/api/v2/spaces/{id}/content/labels
+      access: read
+      pagination: *pg_cursor
+      description: "Labels used on the pages and blog posts of a space: {results: [{id, name, prefix}], next_cursor}."
+      params:
+        id: { type: string, in: path, required: true, description: "Numeric space id" }
+        prefix: { type: string, in: query, description: "Only global, my or team labels" }
+        limit: *p_limit
+        cursor: *p_cursor
+
+    add_label:
+      method: POST
+      path: /wiki/rest/api/content/{id}/label
+      access: write
+      errors: *errors_v1
+      description: "Add one label to a page, blog post or attachment; existing labels stay. Labels are lower case; a name with spaces is split into several labels, so write how-to. Returns {results: [{id, name, prefix}]}, all labels the content has now."
+      params:
+        id: { type: string, in: path, required: true, description: "Content id (for files with att)" }
+        name: { type: string, in: body, required: true, description: "Label, e.g. how-to" }
+        prefix: { type: string, in: body, default: global, description: "global (default) or my (only visible to the account)" }
+
+    remove_label:
+      method: DELETE
+      path: /wiki/rest/api/content/{id}/label
+      access: write
+      errors: *errors_v1
+      description: "Remove a label from a page, blog post or attachment. Returns nothing."
+      params:
+        id: { type: string, in: path, required: true, description: "Content id" }
+        name: { type: string, in: query, required: true, description: "Label to remove" }
+
+    # =========================================================================
+    # Tasks
+    # =========================================================================
+
+    list_tasks:
+      method: GET
+      path: /wiki/api/v2/tasks
+      access: read
+      pagination: *pg_cursor
+      description: "Tasks (check boxes) from pages and blog posts: {results: [{id, localId, spaceId, pageId, status (complete, incomplete), body {storage {value}}, createdBy, assignedTo, completedBy, createdAt, dueAt, completedAt}], next_cursor}. Dates in the filters are Unix times in milliseconds. A check box written without ac:task-id is not listed."
+      params:
+        status: { type: string, in: query, description: "incomplete or complete" }
+        assigned-to: { type: array, in: query, description: "Account ids of the assignees" }
+        page-id: { type: array, in: query, description: "Only tasks on these pages" }
+        space-id: { type: array, in: query, description: "Only tasks in these spaces (numeric ids)" }
+        created-by: { type: array, in: query, description: "Account ids of the creators" }
+        due-at-from: { type: integer, in: query, description: "Due at or after, milliseconds" }
+        due-at-to: { type: integer, in: query, description: "Due at or before, milliseconds" }
+        include-blank-tasks: { type: boolean, in: query, description: "false = leave out tasks without text" }
+        body-format: *p_comment_format
+        limit: *p_limit
+        cursor: *p_cursor
+
+    update_task:
+      method: PUT
+      path: /wiki/api/v2/tasks/{id}
+      access: write
+      description: "Tick or untick a task. The check box on the page changes too. Returns the task."
+      params:
+        id: { type: string, in: path, required: true, description: "Task id (list_tasks, not localId)" }
+        status: { type: string, in: body, required: true, description: "complete or incomplete" }
+
+    # =========================================================================
+    # Restrictions, users, templates, page views
+    # =========================================================================
+
+    get_page_restriction_state:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/restriction-state
+      access: read
+      description: "Whether a page is restricted: {state: OPEN (everyone with access to the space), EDIT_RESTRICTED or VIEW_RESTRICTED}."
+      params:
+        id: *p_page_id
+
+    list_page_permissions:
+      method: GET
+      path: /wiki/api/v2/pages/{id}/permissions
+      access: read
+      pagination: *pg_cursor
+      description: "Direct permissions of users and groups on a page: {results: [{operation (read, update), principal {principalType (user, group), principalId}, createdAt, createdBy}], next_cursor}. They matter when the page is restricted (get_page_restriction_state)."
+      params:
+        id: *p_page_id
+        operation: { type: string, in: query, description: "read or update" }
+        limit: { type: integer, in: query, description: "Entries per page, 1-250 (default 100)" }
+        cursor: *p_cursor
+
+    get_current_user:
+      method: GET
+      path: /wiki/rest/api/user/current
+      access: read
+      errors: *errors_v1
+      description: "The account of the API token: {accountId, displayName, email, accountType, accountStatus, locale}."
+
+    get_users:
+      method: POST
+      path: /wiki/api/v2/users-bulk
+      access: read
+      retry_unsafe: true
+      description: "Names for account ids (authorId, ownerId, assignedTo ...): {results: [{accountId, displayName, email (if visible), accountType, accountStatus}]}. Up to 250 ids."
+      params:
+        accountIds: { type: array, in: body, required: true, description: "Account ids" }
+
+    list_templates:
+      method: GET
+      path: /wiki/rest/api/template/page
+      access: read
+      errors: *errors_v1
+      description: "Page templates made on the site: {results: [{templateId, name, description, templateType, labels}], start, limit, size}. With spaceKey the ones of a space, without it the global ones. The built-in blueprints of Atlassian are not listed."
+      params:
+        spaceKey: { type: string, in: query, description: "Templates of this space" }
+        start: { type: integer, in: query, description: "Index of the first template (default 0)" }
+        limit: { type: integer, in: query, description: "Templates per page (default 25)" }
+
+    get_template:
+      method: GET
+      path: /wiki/rest/api/template/{contentTemplateId}
+      access: read
+      errors: *errors_v1
+      description: "One template with its text in body.storage.value. To use it, replace the placeholders and variables (<at:var ...>) and pass the text to create_page."
+      params:
+        contentTemplateId: { type: string, in: path, required: true, description: "Template id (list_templates)" }
+        expand: { type: string, in: query, default: body, description: "body (default) = with the text" }
+
+    get_page_views:
+      method: GET
+      path: /wiki/rest/api/analytics/content/{contentId}/views
+      access: read
+      errors: *errors_v1
+      description: "How often a page or blog post was viewed: {id, count}, since fromDate if given."
+      params:
+        contentId: { type: string, in: path, required: true, description: "Page or blog post id" }
+        fromDate: { type: string, in: query, description: "Count from this date, YYYY-MM-DD" }
+
+  composites:
+
+    edit_page_text:
+      access: write
+      description: >
+        Replace a passage of a page without sending the whole page: reads the
+        page in storage format, replaces old_text with new_text and saves with
+        the next version number. old_text must be the exact storage markup,
+        entities and tags included, and must occur exactly once; otherwise
+        nothing is changed and the error says how often it was found.
+        replace_all=true replaces every occurrence. If somebody saves at the
+        same moment, the save is refused (409) and nothing is lost: call it
+        again. Returns {id, title, version, replaced, url}.
+      params:
+        page_id: { type: string, required: true, description: "Page id" }
+        old_text: { type: string, required: true, description: "Exact passage in storage format" }
+        new_text: { type: string, required: true, description: "Replacement in storage format; empty deletes the passage" }
+        message: { type: string, description: "Version message, shown in the page history" }
+        replace_all: { type: boolean, description: "true = replace all occurrences (default false)" }
+      depends_on: [get_page, update_page]
+      code: |
+        const page = await api.get_page({ id: params.page_id, "body-format": "storage" });
+        const text = page.body && page.body.storage ? page.body.storage.value : "";
+        if (!params.old_text) throw new Error("old_text must not be empty");
+        const parts = text.split(params.old_text);
+        const found = parts.length - 1;
+        if (found === 0) throw new Error("old_text not found in page " + page.id + " (version " + page.version.number + "). It must match the storage format exactly; read it with get_page.");
+        if (found > 1 && !params.replace_all) throw new Error("old_text occurs " + found + " times in page " + page.id + "; make it longer or pass replace_all=true.");
+        const saved = await api.update_page({
+          page_id: page.id,
+          id: page.id,
+          title: page.title,
+          status: "current",
+          body: { representation: "storage", value: parts.join(params.new_text) },
+          version: { number: page.version.number + 1, message: params.message || "" }
+        });
+        return { id: saved.id, title: saved.title, version: saved.version.number, replaced: found, url: saved.url };
+
+  coverage:
+    endpoints: 62
+    total_endpoints: 390
+    percentage: 16
+    focus: "Confluence pages: pages (storage format, ADF, version check, move, copy), search (CQL, users), spaces (create, update, delete), comments (footer, inline, replies, resolve), attachments (upload, download), labels (pages, spaces), blog posts (create, update), page tree (children, ancestors, folders), versions (history, restore), tasks (check boxes), templates (global, space), restrictions (state, permissions)."
+    missing: "OAuth 2.0 (3LO). Changing page restrictions and space permissions, archiving and publishing schedules, deleting a whole page tree, content and space properties, content states, likes, watches, whiteboards, databases, slides, embeds (smart links) and custom content, creating templates and blueprints, conversion between body formats, exports, classification levels, groups, site settings, themes, audit log."
+    last_reviewed: "2026-12-27"
+
+  setup:
+    credential_steps:
+      - "Choose the Atlassian account ToolMesh works as. A separate account with access only to the spaces it needs is better than a personal admin account: the token can do everything the account can."
+      - "Signed in as this account, open https://id.atlassian.com/manage-profile/security/api-tokens and click Create API token (not the variant with scopes: scoped tokens do not work with the address of the site). Choose an expiry date, at most one year ahead, and copy the token."
+      - "Store the e-mail address of the account as credential confluence_email (CREDENTIAL_CONFLUENCE_EMAIL) and the token as confluence_api_token (CREDENTIAL_CONFLUENCE_API_TOKEN). The same values work for jira.dadl under its own names, CREDENTIAL_JIRA_EMAIL and CREDENTIAL_JIRA_API_TOKEN."
+      - "Set url in backends.yaml to the address of your site, https://<name>.atlassian.net, without /wiki."
+      - "Verify with confluence_health() or get_current_user(). 403 means wrong e-mail address, wrong or expired token, or an account without Confluence license."
+    env_var: CREDENTIAL_CONFLUENCE_API_TOKEN
+    backends_yaml: |
+      - name: confluence
+        transport: rest
+        dadl: confluence.dadl
+        url: "https://example.atlassian.net"
+        # Optional: every ToolMesh user works with an own Atlassian account.
+        # user_credentials:
+        #   - name: confluence_email
+        #     label: "Atlassian account e-mail"
+        #   - name: confluence_api_token
+        #     label: "Atlassian API token"
+    docs_url: "https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/"
+    notes: >
+      Needs two credentials: the account's e-mail address
+      (CREDENTIAL_CONFLUENCE_EMAIL) and its API token
+      (CREDENTIAL_CONFLUENCE_API_TOKEN). API tokens expire after at most one
+      year; note the date and create a new one in time. The account needs a
+      Confluence license and permission for the spaces it should read or
+      change; creating spaces is a permission of its own. Archiving and some
+      restriction features depend on the plan of the site.
+      A token with scopes is accepted only through
+      https://api.atlassian.com/ex/confluence/<cloudId> as url (cloudId from
+      https://<site>/_edge/tenant_info). The paths of this file work there;
+      which scopes the tools need was not worked out.
+
+  examples:
+    - name: "Find and read a page"
+      description: "Search by words, then read the best match as text"
+      code: |
+        const hits = await api.search_content({ cql: 'text ~ "vpn setup" AND type = page', limit: 5 });
+        const page = await api.get_page({ id: hits.results[0].id });
+        return { title: page.title, url: page.url, version: page.version.number, text: page.body.storage.value.replace(/<[^>]+>/g, " ").slice(0, 4000) };
+
+    - name: "Read one section of a long page"
+      description: "Return only the part between two headings"
+      code: |
+        const page = await api.get_page({ id: "123456" });
+        const parts = page.body.storage.value.split(/(?=<h[1-3][ >])/);
+        return parts.find((p) => p.includes("Restore")) || parts.map((p) => p.slice(0, 80));
+
+    - name: "Create a page below another one"
+      description: "Translate the space key, create the page and label it"
+      code: |
+        const space = (await api.list_spaces({ keys: ["DOCS"] })).results[0];
+        const page = await api.create_page({
+          spaceId: space.id, parentId: "123456", title: "Backup check 2027-01",
+          body: { representation: "storage", value: "<h2>Result</h2><ul><li>All jobs green</li></ul>" }
+        });
+        await api.add_label({ id: page.id, name: "backup" });
+        return { id: page.id, url: page.url };
+
+    - name: "Change one passage"
+      description: "Replaces a text that occurs once and keeps the rest of the page"
+      code: |
+        return await api.edit_page_text({ page_id: "123456", old_text: "<td>Version 1.4</td>", new_text: "<td>Version 1.5</td>", message: "Release 1.5" });
+
+    - name: "Rewrite a page with version check"
+      description: "Read, change and save; a 409 means somebody else saved in between"
+      code: |
+        const page = await api.get_page({ id: "123456" });
+        const value = page.body.storage.value + "<p>Checked on 2027-01-04.</p>";
+        return await api.update_page({
+          page_id: page.id, id: page.id, title: page.title,
+          body: { representation: "storage", value },
+          version: { number: page.version.number + 1, message: "Monthly check" }
+        });
