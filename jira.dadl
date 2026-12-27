@@ -1,0 +1,1542 @@
+# jira.dadl -- Jira Cloud REST API for ToolMesh
+# Issues with JQL search, comments, worklogs, links, attachments, projects,
+# components, versions, filters, users, and the boards and sprints of Jira
+# Software. For Confluence pages use confluence.dadl; the same Atlassian
+# account and API token can serve both.
+#
+# Domain Notes for LLM consumers:
+# - CLOUD ONLY: this file is written for Jira Cloud (*.atlassian.net). Jira
+#   Data Center has other search endpoints and other user identifiers.
+# - AUTH: Basic auth with the account's e-mail address and an API token. The
+#   token acts as that account: it sees and may do exactly what the account
+#   may. Changes show the account as author. OAuth 2.0 (3LO) is not modeled.
+# - EXPIRED TOKEN: Jira treats a wrong or expired token partly as an
+#   anonymous request. get_myself answers 401, but searches and lists answer
+#   200 with NOTHING in them. If results are unexpectedly empty, call
+#   jira_health() before concluding that there are no issues.
+# - TEXT FORMAT: Jira stores rich text (description, environment, comments,
+#   worklog comments, text custom fields) as Atlassian Document Format (ADF),
+#   a nested JSON tree. REST v3 reads and writes ADF, REST v2 converts it
+#   from and to Jira wiki markup. This file uses v2 wherever rich text
+#   occurs, so descriptions and comments are plain strings:
+#     h2. Heading | *bold* | _italic_ | {{code}} | * bullet | # numbered
+#     [title|https://example.com] | {code:python}...{code} | {quote}
+#     ||head||head|| / |cell|cell| | [~accountid:<accountId>] mentions a user
+#   Markdown is NOT understood: **bold** and backticks stay literal.
+# - WHEN WIKI MARKUP LOSES CONTENT: sending changed text back through v2
+#   rebuilds the whole field. Headings, lists, links, tables, panels and code
+#   blocks survive; task lists (become bullets), status lozenges (become
+#   coloured text), expands and table cells that contain a pipe do not. Text
+#   sent back unchanged keeps the stored document. For descriptions with such
+#   elements use get_issue_adf and update_issue_adf (v3, lossless).
+# - SEARCH: search_issues is the enhanced JQL search. It needs a restricted
+#   query: "order by created" alone is refused with 400, "project = ABC order
+#   by created" works. Pages are linked by nextPageToken, there is no total
+#   (count_issues gives an approximate one) and isLast marks the end. The
+#   index follows writes with a delay of some seconds: read an issue you just
+#   changed with get_issue, not with a search.
+# - NAMES ARE TRANSLATED: names of statuses, issue types, priorities, fields
+#   and transitions come in the language of the account. For decisions use the
+#   ids and status.statusCategory.key (new, indeterminate, done), which are
+#   the same in every language.
+# - STATUS CHANGES: a status is changed with a transition, never with
+#   update_issue. The available transitions depend on the current status:
+#   call list_transitions first, or use move_issue_to_status.
+# - PEOPLE: users are identified by accountId, never by name or e-mail.
+#   search_users finds it. E-mail addresses may be hidden by the user's
+#   privacy settings.
+# - FIELDS: custom fields are named customfield_NNNNN; list_fields maps them
+#   to names. list_create_fields and get_edit_metadata show which fields a
+#   project accepts, which are required and the allowed values.
+# - ANSWERS ARE TRIMMED: fields that are null, avatar and icon URLs and the
+#   self links are left out. A field missing in an answer is either empty or
+#   was not requested. The web address of an issue is
+#   https://<site>/browse/<KEY>.
+# - PROJECT KINDS: team-managed projects (style next-gen) have their own
+#   issue types, fields and statuses; company-managed ones (classic) share
+#   them. Sprints exist on scrum boards and on team-managed boards with the
+#   sprint feature switched on.
+# - ERRORS: {errorMessages: [...], errors: {field: message}}. A 404 also
+#   means "no permission to see it". A 400 with an errors object names the
+#   offending fields.
+# - RATE LIMITS: Jira allows a burst per second and tenant and charges points
+#   per hour on top. A refused call is a 429, with Retry-After in seconds.
+#   Reads are repeated with exponential backoff; writes are not repeated
+#   (except PUT and DELETE), so a 429 on a write reaches the caller, nothing
+#   was changed and the call can be sent again.
+# - Written against Atlassian's OpenAPI documents for Jira platform v2/v3 and
+#   Jira Software (2026-12) and verified against a live Atlassian Cloud site
+#   (2026-12).
+
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+
+requires:
+  features: [composites, file_url, array_query]
+
+credits:
+  - "Dunkel Cloud GmbH -- maintainer"
+
+source_name: "Jira Cloud REST API"
+source_url: "https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/"
+date: "2026-12-27"
+
+_anchors:
+  issue: &p_issue { type: string, in: path, required: true, description: "Issue key (ABC-123) or numeric id" }
+  project: &p_project { type: string, in: path, required: true, description: "Project key (ABC, case-sensitive) or numeric id" }
+  board: &p_board { type: integer, in: path, required: true, description: "Board id (list_boards)" }
+  sprint: &p_sprint { type: integer, in: path, required: true, description: "Sprint id (list_board_sprints)" }
+  start_at: &p_start_at { type: integer, in: query, description: "Index of the first item, 0-based (default 0)" }
+  max_results: &p_max_results { type: integer, in: query, description: "Items per page (default 50; the server caps it, usually at 100)" }
+  next_page_token: &p_next_page_token { type: string, in: query, description: "nextPageToken of the previous answer; leave out for the first page" }
+  list_fields: &p_list_fields { type: string, in: query, default: "summary,status,issuetype,priority,assignee,updated,parent", description: "Comma-separated field ids to return (default: summary,status,issuetype,priority,assignee,updated,parent); *all for everything" }
+  jql_filter: &p_jql_filter { type: string, in: query, description: "Additional JQL filter, e.g. assignee = currentUser()" }
+  notify: &p_notify { type: boolean, in: query, description: "false = send no notification mails (needs project or Jira admin rights; default true)" }
+  visibility: &p_visibility { type: object, in: body, description: "Restrict who sees it: {type: group or role, identifier: group id or role name}. Leave out for everyone who sees the issue" }
+  issue_keys: &p_issue_keys { type: array, in: body, required: true, description: "Issue keys or ids, at most 50" }
+  pg_offset: &pg_offset
+    strategy: offset
+    request:
+      offset_param: startAt
+      limit_param: maxResults
+      limit_default: 50
+    behavior: expose
+    max_pages: 100
+  pg_token: &pg_token
+    strategy: cursor
+    request:
+      cursor_param: nextPageToken
+      limit_param: maxResults
+      limit_default: 50
+    response:
+      next_cursor: "$.nextPageToken"
+    behavior: expose
+    max_pages: 100
+
+backend:
+  name: jira
+  type: rest
+  version: "1.0"
+  description: "Jira Cloud: search issues with JQL, create, edit, assign and transition issues, comments, worklogs, issue and web links, attachments, changelog, projects, components, versions (releases), saved filters, users and permissions, plus boards, backlogs and sprints of Jira Software. Rich text is Jira wiki markup, with separate lossless ADF tools for descriptions."
+
+  # The same account and token can also serve confluence.dadl, which reads them
+  # under its own names (confluence_email, confluence_api_token).
+  auth:
+    type: basic
+    username_credential: jira_email
+    password_credential: jira_api_token
+
+  # Answers 401 to a wrong or expired token, while searches then answer 200
+  # with an empty list. No side effects.
+  health:
+    tool: get_myself
+    expect_path: "$.accountId"
+
+  defaults:
+    content_type: application/json
+    headers:
+      Accept: application/json
+      # Required for attachment uploads, ignored elsewhere.
+      X-Atlassian-Token: no-check
+    errors:
+      format: json
+      # Field errors leave errorMessages empty; the whole answer, which names
+      # the fields, is the message then.
+      message_path: "$.errorMessages[0]"
+      retry_on: [429, 500, 502, 503, 504]
+      terminal: [400, 401, 403, 404, 405, 409, 412, 413, 422]
+      rate_limit:
+        header: X-RateLimit-Remaining
+        retry_after_header: Retry-After
+      retry_strategy:
+        max_retries: 4
+        backoff: exponential
+        initial_delay: 2s
+    # Leaves out null fields, avatar and icon URLs and self links: a full
+    # issue shrinks to about a third.
+    response:
+      transform: >
+        walk(if type == "object" then
+          del(.avatarUrls, .avatarURI, .avatarId, .iconUrl, .self)
+          | (if (.expand | type) == "string" then del(.expand) else . end)
+          | with_entries(select(.value != null))
+        else . end)
+
+  tools:
+
+    # =========================================================================
+    # Search and read issues
+    # =========================================================================
+
+    search_issues:
+      method: POST
+      path: /rest/api/2/search/jql
+      access: read
+      retry_unsafe: true
+      pagination: none
+      description: >
+        Search issues with JQL. Returns {issues: [{id, key, fields: {...}}],
+        nextPageToken, isLast}. The query must restrict the result (project,
+        assignee, updated, text ...); an unrestricted one is refused with
+        400. Examples: project = ABC AND statusCategory != Done ORDER BY
+        updated DESC | assignee = currentUser() AND resolution = EMPTY | text
+        ~ "login error" | parent = ABC-1 | updated >= -7d | sprint in
+        openSprints(). fields picks what comes back; without it summary,
+        status, issuetype, priority, assignee, reporter, created, updated,
+        labels, parent, duedate and resolution. For long texts add
+        description, for all fields use ["*all"]. Text fields are wiki
+        markup. Next page: repeat the call with nextPageToken until isLast is
+        true. There is no total, see count_issues. An issue changed seconds
+        ago may still be missing: name its id in reconcileIssues or read it
+        with get_issue. With an expired token the answer is an empty list,
+        not an error: check an unexpected empty result with jira_health.
+      params:
+        jql: { type: string, in: body, required: true, description: "JQL query with at least one restriction" }
+        fields: { type: array, in: body, default: [summary, status, issuetype, priority, assignee, reporter, created, updated, labels, parent, duedate, resolution], description: "Field ids to return, e.g. [\"summary\", \"status\", \"customfield_10016\"]; *all = all, *navigable = most, -name leaves one out" }
+        maxResults: { type: integer, in: body, default: 50, description: "Issues per page (default 50, at most 5000 when only id or key are requested, about 100 otherwise)" }
+        nextPageToken: { type: string, in: body, description: "Token of the previous page" }
+        expand: { type: string, in: body, description: "Comma-separated: renderedFields (HTML), names, schema, transitions, changelog, operations, editmeta" }
+        fieldsByKeys: { type: boolean, in: body, description: "true = fields holds field keys instead of ids" }
+        properties: { type: array, in: body, description: "Up to 5 issue property keys to include" }
+        reconcileIssues: { type: array, in: body, description: "Up to 50 numeric issue ids that must be up to date in the result (just written issues)" }
+
+    count_issues:
+      method: POST
+      path: /rest/api/3/search/approximate-count
+      access: read
+      retry_unsafe: true
+      description: >
+        Approximate number of issues a JQL query matches: {count}. The query
+        must restrict the result. Recent changes may not be counted yet.
+      params:
+        jql: { type: string, in: body, required: true, description: "JQL query with at least one restriction" }
+
+    get_issue:
+      method: GET
+      path: /rest/api/2/issue/{issueIdOrKey}
+      access: read
+      description: >
+        One issue with its fields, text as wiki markup. Returns {id, key,
+        fields: {summary, description, status {id, name, statusCategory
+        {key}}, issuetype, project, priority, assignee, reporter, creator,
+        created, updated, duedate, resolution, resolutiondate, labels,
+        components, fixVersions, versions, parent, subtasks, issuelinks,
+        attachment, comment {comments, total}, worklog (first 20),
+        timetracking, customfield_NNNNN ...}}. Without fields everything
+        comes back; name the fields you need to keep the answer small, for
+        example "summary,status,description,comment". Empty fields are left
+        out. expand adds renderedFields (HTML of the texts), names (field id
+        to name), transitions, changelog, editmeta. An issue that was moved is
+        found under its old key; the answer has the new one.
+      params:
+        issueIdOrKey: *p_issue
+        fields: { type: string, in: query, description: "Comma-separated field ids; *all (default), *navigable, or -comment to leave one out" }
+        expand: { type: string, in: query, description: "Comma-separated: renderedFields, names, schema, transitions, changelog, operations, editmeta" }
+        properties: { type: string, in: query, description: "Comma-separated issue property keys, *all for all" }
+
+    get_issue_adf:
+      method: GET
+      path: /rest/api/3/issue/{issueIdOrKey}
+      access: read
+      description: >
+        One issue with its rich text as Atlassian Document Format (JSON tree
+        {type: doc, version: 1, content: [...]}) instead of wiki markup. Use
+        it before update_issue_adf, to change a description without losing
+        task lists, status lozenges or expands. ADF is several times larger
+        than the text: request single fields. Returns {id, key,
+        fields}; without fields only summary and description.
+      params:
+        issueIdOrKey: *p_issue
+        fields: { type: string, in: query, default: "summary,description", description: "Comma-separated field ids (default summary,description)" }
+      response:
+        transform: "del(.self, .expand)"
+
+    bulk_fetch_issues:
+      method: POST
+      path: /rest/api/2/issue/bulkfetch
+      access: read
+      retry_unsafe: true
+      description: >
+        Read up to 100 issues by key or id in one call. Returns {issues: [{id,
+        key, fields}], issueErrors}. Keys that do not exist or are not visible
+        are simply missing in issues. Unlike a search this shows the current
+        state.
+      params:
+        issueIdsOrKeys: { type: array, in: body, required: true, description: "Up to 100 issue keys or ids" }
+        fields: { type: array, in: body, default: [summary, status, issuetype, priority, assignee, reporter, created, updated, labels, parent, duedate, resolution], description: "Field ids to return (default as in search_issues; [\"*all\"] for all)" }
+        expand: { type: array, in: body, description: "renderedFields, names, schema, transitions, changelog, operations, editmeta" }
+        properties: { type: array, in: body, description: "Up to 5 issue property keys" }
+
+    list_issue_changelog:
+      method: GET
+      path: /rest/api/3/issue/{issueIdOrKey}/changelog
+      access: read
+      pagination: *pg_offset
+      description: >
+        Who changed what on an issue, oldest first. Returns {values: [{id,
+        author {accountId, displayName}, created, items: [{field, fieldId,
+        from, fromString, to, toString}]}], startAt, maxResults, total,
+        isLast}. Status changes have fieldId status. Up to 100 per page.
+      params:
+        issueIdOrKey: *p_issue
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    # =========================================================================
+    # Create, edit, assign, transition, delete issues
+    # =========================================================================
+
+    list_create_issue_types:
+      method: GET
+      path: /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes
+      access: read
+      pagination: *pg_offset
+      description: >
+        Issue types the account can create in a project. Returns {issueTypes:
+        [{id, name, untranslatedName, description, subtask, hierarchyLevel (1
+        epic, 0 standard, -1 subtask)}], total}. Use the id in create_issue.
+      params:
+        projectIdOrKey: *p_project
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    list_create_fields:
+      method: GET
+      path: /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}
+      access: read
+      pagination: *pg_offset
+      description: >
+        Fields for creating an issue of one type in a project, with the
+        required ones and the allowed values. Returns {fields: [{fieldId,
+        name, required, hasDefaultValue, schema {type, items, custom},
+        operations, allowedValues: [{id, name or value}]}], total}. Call it
+        when create_issue answers that a field is required or not on the
+        screen.
+      params:
+        projectIdOrKey: *p_project
+        issueTypeId: { type: string, in: path, required: true, description: "Issue type id (list_create_issue_types)" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_edit_metadata:
+      method: GET
+      path: /rest/api/3/issue/{issueIdOrKey}/editmeta
+      access: read
+      description: >
+        Fields of an issue the account can edit, with allowed values. Returns
+        {fields: {<fieldId>: {name, required, schema, operations (set, add,
+        remove ...), allowedValues}}}. A field missing here is not on the edit
+        screen and update_issue refuses it.
+      params:
+        issueIdOrKey: *p_issue
+
+    create_issue:
+      method: POST
+      path: /rest/api/2/issue
+      access: write
+      description: >
+        Create an issue or subtask. fields needs project, issuetype, summary
+        and whatever else the project requires (list_create_fields), for
+        example {"project": {"key": "ABC"}, "issuetype": {"id": "10007"},
+        "summary": "Login fails", "description": "h2. Steps\n# open the
+        page", "labels": ["web"], "priority": {"id": "2"}, "assignee": {"id":
+        "<accountId>"}, "duedate": "2026-12-31", "components": [{"id":
+        "10000"}], "fixVersions": [{"id": "10001"}], "parent": {"key":
+        "ABC-1"}}. parent is the epic of a standard issue or the issue a
+        subtask belongs to. Texts are wiki markup, not Markdown. The issue
+        type can be given by name, but names can be translated: prefer ids.
+        Returns {id, key}. The status is always the initial one of the
+        workflow. Sprints are set with move_issues_to_sprint. If summary is
+        missing altogether Jira answers with the misleading "one of 'fields'
+        or 'update' required".
+      params:
+        fields: { type: object, in: body, required: true, description: "Field values, see description" }
+        update: { type: object, in: body, description: "Operations for fields not given in fields, e.g. {\"issuelinks\": [{\"add\": {\"type\": {\"name\": \"Blocks\"}, \"outwardIssue\": {\"key\": \"ABC-2\"}}}]}" }
+
+    bulk_create_issues:
+      method: POST
+      path: /rest/api/2/issue/bulk
+      access: write
+      description: >
+        Create up to 50 issues in one call. issueUpdates is a list of {fields,
+        update} objects as in create_issue. Returns {issues: [{id, key}],
+        errors: [{status, elementErrors, failedElementNumber}]}: the valid
+        ones are created even when others fail (failedElementNumber is the
+        0-based position). When all fail the call ends with 400.
+      params:
+        issueUpdates: { type: array, in: body, required: true, description: "List of {fields: {...}, update: {...}}, at most 50" }
+
+    update_issue:
+      method: PUT
+      path: /rest/api/2/issue/{issueIdOrKey}
+      access: write
+      description: >
+        Change fields of an issue; fields not named stay as they are. fields
+        sets values ({"summary": "New", "duedate": null, "labels": ["a",
+        "b"]}; null clears, lists are replaced as a whole). update changes
+        lists step by step ({"labels": [{"add": "x"}, {"remove": "y"}],
+        "fixVersions": [{"add": {"id": "10001"}}]}). A field may be in one of
+        both only. Returns nothing, or the issue with returnIssue=true. Not
+        for the status: use transition_issue. TEXT FIELDS are wiki markup and
+        are rebuilt from it: task lists, status lozenges and expands of the
+        stored description are lost when you send changed text. If the
+        description has such elements, use get_issue_adf and
+        update_issue_adf. There is no version check: the last writer wins, so
+        read the issue right before you change a text.
+      params:
+        issueIdOrKey: *p_issue
+        fields: { type: object, in: body, description: "Field id to new value; null clears a field" }
+        update: { type: object, in: body, description: "Field id to list of operations {add|remove|set|edit: value}" }
+        notifyUsers: *p_notify
+        returnIssue: { type: boolean, in: query, description: "true = return the changed issue" }
+
+    update_issue_adf:
+      method: PUT
+      path: /rest/api/3/issue/{issueIdOrKey}
+      access: write
+      description: >
+        Like update_issue, but rich-text fields take Atlassian Document Format
+        ({"description": {"type": "doc", "version": 1, "content": [{"type":
+        "paragraph", "content": [{"type": "text", "text": "Hello"}]}]}}). Read
+        the current document with get_issue_adf, change the nodes you need and
+        send the whole document back: everything else is kept exactly. Returns
+        nothing on success; an invalid document is a 400.
+      params:
+        issueIdOrKey: *p_issue
+        fields: { type: object, in: body, description: "Field id to new value; rich text as ADF document" }
+        update: { type: object, in: body, description: "Field id to list of operations" }
+        notifyUsers: *p_notify
+
+    assign_issue:
+      method: PUT
+      path: /rest/api/3/issue/{issueIdOrKey}/assignee
+      access: write
+      description: >
+        Assign an issue. accountId is the user (search_assignable_users),
+        null removes the assignee, "-1" sets the default assignee of the
+        project. Returns nothing.
+      params:
+        issueIdOrKey: *p_issue
+        accountId: { type: string, in: body, required: true, description: "Account id, null to unassign, \"-1\" for the project default" }
+
+    delete_issue:
+      method: DELETE
+      path: /rest/api/3/issue/{issueIdOrKey}
+      access: dangerous
+      description: >
+        Delete an issue for good, with its comments, worklogs and
+        attachments; Jira has no trash for issues. An issue with subtasks is
+        refused unless deleteSubtasks is "true". Returns nothing. Usually
+        closing the issue with a transition is the better choice.
+      params:
+        issueIdOrKey: *p_issue
+        deleteSubtasks: { type: string, in: query, description: "\"true\" = also delete the subtasks (default \"false\")" }
+
+    list_transitions:
+      method: GET
+      path: /rest/api/2/issue/{issueIdOrKey}/transitions
+      access: read
+      description: >
+        Transitions the account can perform on an issue in its current
+        status. Returns {transitions: [{id, name, to {id, name,
+        statusCategory {key: new, indeterminate or done}}, hasScreen,
+        isGlobal, isConditional}]}. With expand=transitions.fields each
+        transition also lists the fields of its screen (required,
+        allowedValues), for example the resolution.
+      params:
+        issueIdOrKey: *p_issue
+        expand: { type: string, in: query, description: "transitions.fields = show the fields of each transition" }
+        transitionId: { type: string, in: query, description: "Only this transition" }
+
+    transition_issue:
+      method: POST
+      path: /rest/api/2/issue/{issueIdOrKey}/transitions
+      access: write
+      description: >
+        Change the status of an issue by performing a transition. transition
+        is {"id": "31"}, the id of a transition from list_transitions (not the
+        id of the target status). fields sets fields of the transition screen
+        ({"resolution": {"name": "Done"}}), update can add a comment
+        ({"comment": [{"add": {"body": "Fixed in 1.2"}}]}); fields that are
+        not on the transition's screen are refused. Returns nothing.
+      params:
+        issueIdOrKey: *p_issue
+        transition: { type: object, in: body, required: true, description: "{\"id\": \"<transition id>\"}" }
+        fields: { type: object, in: body, description: "Fields of the transition screen" }
+        update: { type: object, in: body, description: "Operations, e.g. {\"comment\": [{\"add\": {\"body\": \"text\"}}]}" }
+
+    # =========================================================================
+    # Comments
+    # =========================================================================
+
+    list_comments:
+      method: GET
+      path: /rest/api/2/issue/{issueIdOrKey}/comment
+      access: read
+      pagination: *pg_offset
+      description: >
+        Comments of an issue, oldest first. Returns {comments: [{id, author
+        {accountId, displayName}, body (wiki markup), created, updated,
+        updateAuthor, visibility, jsdPublic}], startAt, maxResults, total}.
+        orderBy=-created gives the newest first. jsdPublic=false is an
+        internal note of a service project.
+      params:
+        issueIdOrKey: *p_issue
+        orderBy: { type: string, in: query, description: "created (default, oldest first) or -created" }
+        expand: { type: string, in: query, description: "renderedBody = also the HTML" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_comment:
+      method: GET
+      path: /rest/api/2/issue/{issueIdOrKey}/comment/{id}
+      access: read
+      description: "One comment: {id, author, body (wiki markup), created, updated, visibility}."
+      params:
+        issueIdOrKey: *p_issue
+        id: { type: string, in: path, required: true, description: "Comment id" }
+        expand: { type: string, in: query, description: "renderedBody = also the HTML" }
+
+    add_comment:
+      method: POST
+      path: /rest/api/2/issue/{issueIdOrKey}/comment
+      access: write
+      description: >
+        Add a comment to an issue. body is wiki markup, not Markdown;
+        [~accountid:<accountId>] mentions and notifies a user. Returns the
+        comment with its id. On a service project (Jira Service Management) a
+        comment is visible to the customer unless you pass properties
+        [{"key": "sd.public.comment", "value": {"internal": true}}].
+      params:
+        issueIdOrKey: *p_issue
+        body: { type: string, in: body, required: true, description: "Comment text in wiki markup" }
+        visibility: *p_visibility
+        properties: { type: array, in: body, description: "Comment properties [{key, value}], see description" }
+
+    update_comment:
+      method: PUT
+      path: /rest/api/2/issue/{issueIdOrKey}/comment/{id}
+      access: write
+      description: >
+        Replace the text of a comment. body is the complete new text in wiki
+        markup. Returns the comment. Without visibility an existing
+        restriction is kept.
+      params:
+        issueIdOrKey: *p_issue
+        id: { type: string, in: path, required: true, description: "Comment id" }
+        body: { type: string, in: body, required: true, description: "New text in wiki markup" }
+        visibility: *p_visibility
+        notifyUsers: { type: boolean, in: query, description: "false = send no notification mails (default true)" }
+
+    delete_comment:
+      method: DELETE
+      path: /rest/api/3/issue/{issueIdOrKey}/comment/{id}
+      access: dangerous
+      description: "Delete a comment for good. Returns nothing."
+      params:
+        issueIdOrKey: *p_issue
+        id: { type: string, in: path, required: true, description: "Comment id" }
+
+    # =========================================================================
+    # Worklogs
+    # =========================================================================
+
+    list_worklogs:
+      method: GET
+      path: /rest/api/2/issue/{issueIdOrKey}/worklog
+      access: read
+      description: >
+        Time logged on an issue, oldest first. Returns {worklogs: [{id,
+        issueId, author {accountId, displayName}, comment (wiki markup),
+        started, created, updated, timeSpent ("1h 30m"), timeSpentSeconds,
+        visibility}], startAt, maxResults, total}. Up to 5000 per page.
+      pagination:
+        strategy: offset
+        request:
+          offset_param: startAt
+          limit_param: maxResults
+          limit_default: 1000
+        behavior: expose
+        max_pages: 20
+      params:
+        issueIdOrKey: *p_issue
+        startedAfter: { type: integer, in: query, description: "Only work started at or after this time, Unix time in milliseconds" }
+        startedBefore: { type: integer, in: query, description: "Only work started before this time, Unix time in milliseconds" }
+        startAt: *p_start_at
+        maxResults: { type: integer, in: query, description: "Worklogs per page (default and maximum 5000)" }
+
+    add_worklog:
+      method: POST
+      path: /rest/api/2/issue/{issueIdOrKey}/worklog
+      access: write
+      description: >
+        Log work on an issue as the account of the token. Give timeSpent
+        ("1h 30m", units w d h m) or timeSpentSeconds, not both. started has
+        the form 2026-12-27T10:00:00.000+0000 (milliseconds and an offset
+        without colon are required; default now). By default the remaining
+        estimate is reduced by the time logged; adjustEstimate=leave keeps
+        it, new sets newEstimate, manual reduces by reduceBy. Returns the
+        worklog.
+      params:
+        issueIdOrKey: *p_issue
+        timeSpent: { type: string, in: body, description: "Time as text: 2h, 1d 4h, 45m" }
+        timeSpentSeconds: { type: integer, in: body, description: "Time in seconds, at least 60" }
+        started: { type: string, in: body, description: "Start, e.g. 2026-12-27T10:00:00.000+0000" }
+        comment: { type: string, in: body, description: "Text in wiki markup" }
+        visibility: *p_visibility
+        adjustEstimate: { type: string, in: query, description: "auto (default), leave, new, manual" }
+        newEstimate: { type: string, in: query, description: "Remaining estimate for adjustEstimate=new, e.g. 2d" }
+        reduceBy: { type: string, in: query, description: "Reduction for adjustEstimate=manual, e.g. 1h" }
+        notifyUsers: { type: boolean, in: query, description: "false = send no notification mails (default true)" }
+
+    update_worklog:
+      method: PUT
+      path: /rest/api/2/issue/{issueIdOrKey}/worklog/{id}
+      access: write
+      description: >
+        Change time, start or text of a worklog. Fields left out stay as they
+        are. Same formats as add_worklog. Returns the worklog.
+      params:
+        issueIdOrKey: *p_issue
+        id: { type: string, in: path, required: true, description: "Worklog id" }
+        timeSpent: { type: string, in: body, description: "Time as text: 2h, 1d 4h, 45m" }
+        timeSpentSeconds: { type: integer, in: body, description: "Time in seconds, at least 60" }
+        started: { type: string, in: body, description: "Start, e.g. 2026-12-27T10:00:00.000+0000" }
+        comment: { type: string, in: body, description: "Text in wiki markup" }
+        visibility: *p_visibility
+        adjustEstimate: { type: string, in: query, description: "auto (default), leave, new" }
+        newEstimate: { type: string, in: query, description: "Remaining estimate for adjustEstimate=new" }
+        notifyUsers: { type: boolean, in: query, description: "false = send no notification mails (default true)" }
+
+    delete_worklog:
+      method: DELETE
+      path: /rest/api/3/issue/{issueIdOrKey}/worklog/{id}
+      access: dangerous
+      description: "Delete a worklog for good. By default the remaining estimate grows by its time (adjustEstimate as in add_worklog; increaseBy for manual). Returns nothing."
+      params:
+        issueIdOrKey: *p_issue
+        id: { type: string, in: path, required: true, description: "Worklog id" }
+        adjustEstimate: { type: string, in: query, description: "auto (default), leave, new, manual" }
+        newEstimate: { type: string, in: query, description: "Remaining estimate for adjustEstimate=new" }
+        increaseBy: { type: string, in: query, description: "Increase for adjustEstimate=manual" }
+        notifyUsers: { type: boolean, in: query, description: "false = send no notification mails (default true)" }
+
+    list_updated_worklogs:
+      method: GET
+      path: /rest/api/3/worklog/updated
+      access: read
+      description: >
+        Ids of all worklogs on the site added or changed since a time, for
+        time reports. Returns {values: [{worklogId, updatedTime}], since,
+        until, lastPage}, up to 1000 per page, oldest first. If lastPage is
+        false, call again with since = until. Entries of the last minute are
+        not included. Read the worklogs with bulk_get_worklogs.
+      params:
+        since: { type: integer, in: query, description: "Unix time in milliseconds (default 0 = all)" }
+
+    bulk_get_worklogs:
+      method: POST
+      path: /rest/api/2/worklog/list
+      access: read
+      retry_unsafe: true
+      description: >
+        Read up to 1000 worklogs by id, across issues. Returns a list of {id,
+        issueId (numeric), author, comment, started, timeSpentSeconds ...}.
+        Worklogs the account may not see are left out silently.
+      params:
+        ids: { type: array, in: body, required: true, description: "Numeric worklog ids, at most 1000" }
+
+    # =========================================================================
+    # Links between issues and web links
+    # =========================================================================
+
+    list_issue_link_types:
+      method: GET
+      path: /rest/api/3/issueLinkType
+      access: read
+      description: "Kinds of links between issues: {issueLinkTypes: [{id, name (Blocks), inward (is blocked by), outward (blocks)}]}."
+
+    create_issue_link:
+      method: POST
+      path: /rest/api/2/issueLink
+      access: write
+      description: >
+        Link two issues. Read it as: inwardIssue <outward text of the type>
+        outwardIssue. With type {"name": "Blocks"}, inwardIssue {"key":
+        "ABC-1"} and outwardIssue {"key": "ABC-2"}, ABC-1 blocks ABC-2. comment
+        ({"body": "text"}) adds a comment to the outward issue. Returns
+        nothing; the links with their ids are in fields.issuelinks of
+        get_issue. A link that exists already is not created twice.
+      params:
+        type: { type: object, in: body, required: true, description: "{\"name\": \"Blocks\"} or {\"id\": \"10000\"} (list_issue_link_types)" }
+        inwardIssue: { type: object, in: body, required: true, description: "{\"key\": \"ABC-1\"}, the issue that blocks, clones, duplicates ..." }
+        outwardIssue: { type: object, in: body, required: true, description: "{\"key\": \"ABC-2\"}, the issue that is blocked, cloned, duplicated ..." }
+        comment: { type: object, in: body, description: "{\"body\": \"wiki markup\"}" }
+
+    remove_issue_link:
+      method: DELETE
+      path: /rest/api/3/issueLink/{linkId}
+      access: write
+      description: "Remove the link between two issues; the issues stay. linkId is the id in fields.issuelinks. Returns nothing."
+      params:
+        linkId: { type: string, in: path, required: true, description: "Link id (fields.issuelinks[].id)" }
+
+    list_remote_links:
+      method: GET
+      path: /rest/api/3/issue/{issueIdOrKey}/remotelink
+      access: read
+      description: "Web links of an issue, also linked Confluence pages. Returns a list of {id, globalId, relationship, application, object {url, title, summary, status}}."
+      params:
+        issueIdOrKey: *p_issue
+        globalId: { type: string, in: query, description: "Only the link with this globalId" }
+
+    set_remote_link:
+      method: POST
+      path: /rest/api/3/issue/{issueIdOrKey}/remotelink
+      access: write
+      description: >
+        Add a web link to an issue. object is {"url": "https://example.com/1",
+        "title": "Offer 1", "summary": "optional", "status": {"resolved":
+        true}}. With a globalId of your choice (for example the URL) a second
+        call updates the link instead of adding another one; an update
+        replaces the whole link. Returns {id}.
+      params:
+        issueIdOrKey: *p_issue
+        object: { type: object, in: body, required: true, description: "{url, title, summary, icon, status}; url and title are required" }
+        globalId: { type: string, in: body, description: "Your unique key of the link, up to 255 characters" }
+        relationship: { type: string, in: body, description: "Heading the link is shown under, e.g. \"documented in\"" }
+
+    remove_remote_link:
+      method: DELETE
+      path: /rest/api/3/issue/{issueIdOrKey}/remotelink/{linkId}
+      access: write
+      description: "Remove a web link from an issue. Returns nothing."
+      params:
+        issueIdOrKey: *p_issue
+        linkId: { type: string, in: path, required: true, description: "Link id (list_remote_links)" }
+
+    # =========================================================================
+    # Watchers and attachments
+    # =========================================================================
+
+    list_watchers:
+      method: GET
+      path: /rest/api/3/issue/{issueIdOrKey}/watchers
+      access: read
+      description: "Users watching an issue: {isWatching, watchCount, watchers: [{accountId, displayName}]}."
+      params:
+        issueIdOrKey: *p_issue
+
+    watch_issue:
+      method: POST
+      path: /rest/api/3/issue/{issueIdOrKey}/watchers
+      access: write
+      description: >
+        Add the account of the token to the watchers of an issue. Returns
+        nothing. Other users cannot be added with this file (Jira wants a bare
+        JSON string there, which DADL cannot send); mention them in a comment
+        instead.
+      params:
+        issueIdOrKey: *p_issue
+
+    remove_watcher:
+      method: DELETE
+      path: /rest/api/3/issue/{issueIdOrKey}/watchers
+      access: write
+      description: "Remove a user from the watchers of an issue. Returns nothing."
+      params:
+        issueIdOrKey: *p_issue
+        accountId: { type: string, in: query, required: true, description: "Account id of the watcher" }
+
+    get_attachment:
+      method: GET
+      path: /rest/api/3/attachment/{id}
+      access: read
+      description: "Data of an attachment, not the file: {id, filename, mimeType, size, created, author, content (URL that needs the login)}. The ids are in fields.attachment of get_issue."
+      params:
+        id: { type: string, in: path, required: true, description: "Attachment id" }
+
+    download_attachment:
+      method: GET
+      path: /rest/api/3/attachment/content/{id}
+      access: read
+      description: "Download an attachment. Returns a temporary download URL for the file."
+      params:
+        id: { type: string, in: path, required: true, description: "Attachment id (fields.attachment of get_issue)" }
+        redirect: { type: boolean, in: query, default: false, description: "Leave at false: Jira sends the file itself instead of redirecting to its media server" }
+      response:
+        type: file_url
+        ttl: 1h
+
+    add_attachment:
+      method: POST
+      path: /rest/api/3/issue/{issueIdOrKey}/attachments
+      access: write
+      content_type: multipart/form-data
+      max_body_size: 100MB
+      description: >
+        Attach a file to an issue. Returns a list with the new attachment
+        [{id, filename, mimeType, size, content}]. A file of the same name is
+        added next to the old one, not replaced. To show an attached image in
+        a text write !filename.png! in wiki markup. The site limits the size
+        (often 1 GB, set by the Jira admin); this tool takes up to 100 MB.
+      params:
+        issueIdOrKey: *p_issue
+        file: { type: file_url, in: body, required: true, description: "URL of the file to attach" }
+
+    delete_attachment:
+      method: DELETE
+      path: /rest/api/3/attachment/{id}
+      access: dangerous
+      description: "Delete an attachment for good. Returns nothing."
+      params:
+        id: { type: string, in: path, required: true, description: "Attachment id" }
+
+    # =========================================================================
+    # Projects
+    # =========================================================================
+
+    list_projects:
+      method: GET
+      path: /rest/api/3/project/search
+      access: read
+      pagination: *pg_offset
+      description: >
+        Projects the account can see. Returns {values: [{id, key, name,
+        projectTypeKey (software, business, service_desk), style (next-gen =
+        team-managed, classic = company-managed), simplified, isPrivate}],
+        startAt, maxResults, total, isLast}. query matches key or name.
+        action=create lists the projects the account can create issues in.
+      params:
+        query: { type: string, in: query, description: "Text in key or name, case-insensitive" }
+        keys: { type: array, in: query, description: "Only these project keys (up to 50)" }
+        typeKey: { type: string, in: query, description: "software, business, service_desk; comma-separated" }
+        categoryId: { type: integer, in: query, description: "Only this project category" }
+        action: { type: string, in: query, description: "view (default), browse, edit (admin) or create (issues)" }
+        status: { type: array, in: query, description: "live (default), archived, deleted" }
+        orderBy: { type: string, in: query, description: "key (default), name, category, owner, issueCount, lastIssueUpdatedDate; -key reverses" }
+        expand: { type: string, in: query, description: "Comma-separated: description, lead, issueTypes, url, projectKeys, insight (issue count, last change)" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_project:
+      method: GET
+      path: /rest/api/3/project/{projectIdOrKey}
+      access: read
+      description: "One project: {id, key, name, description, lead, issueTypes: [{id, name, subtask, hierarchyLevel}], components, versions, projectTypeKey, style, assigneeType, roles}."
+      params:
+        projectIdOrKey: *p_project
+        expand: { type: string, in: query, description: "Comma-separated: issueTypeHierarchy, projectKeys, insight" }
+
+    get_project_statuses:
+      method: GET
+      path: /rest/api/3/project/{projectIdOrKey}/statuses
+      access: read
+      description: "Statuses an issue can have in a project, per issue type: a list of {id, name, subtask, statuses: [{id, name, untranslatedName, statusCategory {key}}]}."
+      params:
+        projectIdOrKey: *p_project
+
+    create_project:
+      method: POST
+      path: /rest/api/3/project
+      access: admin
+      description: >
+        Create a project (needs Jira admin rights). key: 2 to 10 uppercase
+        letters and digits, starting with a letter. projectTypeKey software
+        with projectTemplateKey
+        com.pyxis.greenhopper.jira:gh-simplified-agility-kanban or
+        ...:gh-simplified-agility-scrum (team-managed),
+        ...:gh-simplified-kanban-classic or ...:gh-simplified-scrum-classic
+        (company-managed, with a board); business with
+        com.atlassian.jira-core-project-templates:jira-core-simplified-project-management.
+        leadAccountId is required. In a company-managed project the creator is
+        not project admin automatically: until someone adds the account to the
+        role Administrators in the project settings, deleting issues and
+        creating versions or components can be refused. Returns {id, key}.
+      params:
+        key: { type: string, in: body, required: true, description: "Project key" }
+        name: { type: string, in: body, required: true, description: "Name" }
+        projectTypeKey: { type: string, in: body, required: true, description: "software, business or service_desk" }
+        projectTemplateKey: { type: string, in: body, description: "Template, see description" }
+        leadAccountId: { type: string, in: body, required: true, description: "Account id of the project lead" }
+        description: { type: string, in: body, description: "Short description" }
+        assigneeType: { type: string, in: body, description: "PROJECT_LEAD or UNASSIGNED: who gets new issues" }
+        categoryId: { type: integer, in: body, description: "Project category id" }
+        url: { type: string, in: body, description: "Link to more information" }
+
+    update_project:
+      method: PUT
+      path: /rest/api/3/project/{projectIdOrKey}
+      access: admin
+      description: >
+        Change name, description, lead, key or category of a project (needs
+        project admin rights; the key needs Jira admin rights). Fields left
+        out stay as they are. A new key re-indexes the project and changes
+        every issue key; old keys keep working. Returns the project.
+      params:
+        projectIdOrKey: *p_project
+        name: { type: string, in: body, description: "Name" }
+        description: { type: string, in: body, description: "Short description" }
+        leadAccountId: { type: string, in: body, description: "Account id of the project lead" }
+        assigneeType: { type: string, in: body, description: "PROJECT_LEAD or UNASSIGNED" }
+        key: { type: string, in: body, description: "New project key" }
+        categoryId: { type: integer, in: body, description: "Project category id, -1 removes it" }
+        url: { type: string, in: body, description: "Link to more information" }
+
+    delete_project:
+      method: DELETE
+      path: /rest/api/3/project/{projectIdOrKey}
+      access: dangerous
+      description: >
+        Delete a project with all its issues (needs Jira admin rights). By
+        default it goes to the recycle bin for 60 days, where restore_project
+        gets it back; enableUndo=false deletes it for good. A company-managed
+        project leaves its schemes, screens, workflow and the filter of its
+        board behind; delete_filter removes the filter, the rest is removed in
+        the Jira administration. Returns nothing.
+      params:
+        projectIdOrKey: *p_project
+        enableUndo: { type: boolean, in: query, description: "true (default) = recycle bin, false = delete for good" }
+
+    restore_project:
+      method: POST
+      path: /rest/api/3/project/{projectIdOrKey}/restore
+      access: admin
+      description: "Restore a project from the recycle bin or the archive (needs Jira admin rights). Returns the project. Deleted projects are listed by list_projects with status [\"deleted\"]."
+      params:
+        projectIdOrKey: *p_project
+
+    # =========================================================================
+    # Components and versions
+    # =========================================================================
+
+    list_components:
+      method: GET
+      path: /rest/api/3/project/{projectIdOrKey}/component
+      access: read
+      pagination: *pg_offset
+      description: "Components of a project with their issue count. Returns {values: [{id, name, description, lead, assigneeType, issueCount}], startAt, maxResults, total, isLast}."
+      params:
+        projectIdOrKey: *p_project
+        query: { type: string, in: query, description: "Text in name or description" }
+        orderBy: { type: string, in: query, description: "name, description, issueCount, lead; -name reverses" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+      response:
+        transform: >
+          .values |= map(del(.componentBean))
+          | walk(if type == "object" then
+              del(.avatarUrls, .self) | with_entries(select(.value != null))
+            else . end)
+
+    create_component:
+      method: POST
+      path: /rest/api/3/component
+      access: write
+      description: "Create a component in a project (needs project admin rights). Returns {id, name, project ...}."
+      params:
+        project: { type: string, in: body, required: true, description: "Project key" }
+        name: { type: string, in: body, required: true, description: "Name, unique in the project" }
+        description: { type: string, in: body, description: "Description" }
+        leadAccountId: { type: string, in: body, description: "Account id of the component lead" }
+        assigneeType: { type: string, in: body, description: "PROJECT_DEFAULT (default), COMPONENT_LEAD, PROJECT_LEAD, UNASSIGNED" }
+
+    update_component:
+      method: PUT
+      path: /rest/api/3/component/{id}
+      access: write
+      description: "Change a component; fields left out stay as they are. leadAccountId \"\" removes the lead. Returns the component."
+      params:
+        id: { type: string, in: path, required: true, description: "Component id" }
+        name: { type: string, in: body, description: "Name" }
+        description: { type: string, in: body, description: "Description" }
+        leadAccountId: { type: string, in: body, description: "Account id of the lead, \"\" removes it" }
+        assigneeType: { type: string, in: body, description: "PROJECT_DEFAULT, COMPONENT_LEAD, PROJECT_LEAD, UNASSIGNED" }
+
+    delete_component:
+      method: DELETE
+      path: /rest/api/3/component/{id}
+      access: dangerous
+      description: "Delete a component. Its issues lose it, or get the component named in moveIssuesTo. Returns nothing."
+      params:
+        id: { type: string, in: path, required: true, description: "Component id" }
+        moveIssuesTo: { type: string, in: query, description: "Id of the component the issues get instead" }
+
+    list_versions:
+      method: GET
+      path: /rest/api/3/project/{projectIdOrKey}/version
+      access: read
+      pagination: *pg_offset
+      description: >
+        Versions (releases) of a project. Returns {values: [{id, name,
+        description, released, archived, startDate, releaseDate, overdue,
+        projectId}], startAt, maxResults, total, isLast}.
+      params:
+        projectIdOrKey: *p_project
+        status: { type: string, in: query, description: "Comma-separated: released, unreleased, archived" }
+        query: { type: string, in: query, description: "Text in name or description" }
+        orderBy: { type: string, in: query, description: "sequence, name, startDate, releaseDate; -releaseDate reverses" }
+        expand: { type: string, in: query, description: "issuesstatus = number of issues per status category, operations, driver, approvers" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_version_unresolved_count:
+      method: GET
+      path: /rest/api/3/version/{id}/unresolvedIssueCount
+      access: read
+      description: "Progress of a version: {issuesCount, issuesUnresolvedCount}."
+      params:
+        id: { type: string, in: path, required: true, description: "Version id" }
+
+    create_version:
+      method: POST
+      path: /rest/api/3/version
+      access: write
+      description: "Create a version in a project (needs project admin rights). Dates are YYYY-MM-DD. Returns the version with its id."
+      params:
+        projectId: { type: integer, in: body, required: true, description: "Numeric project id (get_project)" }
+        name: { type: string, in: body, required: true, description: "Name, unique in the project" }
+        description: { type: string, in: body, description: "Description" }
+        startDate: { type: string, in: body, description: "YYYY-MM-DD" }
+        releaseDate: { type: string, in: body, description: "YYYY-MM-DD" }
+        released: { type: boolean, in: body, description: "true = already released" }
+
+    update_version:
+      method: PUT
+      path: /rest/api/3/version/{id}
+      access: write
+      description: >
+        Change, release or archive a version; fields left out stay as they
+        are. released=true releases it; with moveUnfixedIssuesTo (the self URL
+        of another version, https://<site>/rest/api/3/version/<id>) its open
+        issues move there. Returns the version.
+      params:
+        id: { type: string, in: path, required: true, description: "Version id" }
+        name: { type: string, in: body, description: "Name" }
+        description: { type: string, in: body, description: "Description" }
+        startDate: { type: string, in: body, description: "YYYY-MM-DD" }
+        releaseDate: { type: string, in: body, description: "YYYY-MM-DD" }
+        released: { type: boolean, in: body, description: "true = released, false = reopen" }
+        archived: { type: boolean, in: body, description: "true = archived" }
+        moveUnfixedIssuesTo: { type: string, in: body, description: "URL of the version that gets the open issues, only together with released=true" }
+
+    delete_version:
+      method: POST
+      path: /rest/api/3/version/{id}/removeAndSwap
+      access: dangerous
+      description: >
+        Delete a version for good (needs project admin rights; without them
+        Jira answers 400). Issues that name it lose it, or get the versions
+        given in moveFixIssuesTo (fix version) and moveAffectedIssuesTo
+        (affects version). customFieldReplacementList can stay empty. Returns
+        nothing.
+      params:
+        id: { type: string, in: path, required: true, description: "Version id" }
+        moveFixIssuesTo: { type: integer, in: body, description: "Version id that replaces it as fix version" }
+        moveAffectedIssuesTo: { type: integer, in: body, description: "Version id that replaces it as affected version" }
+        customFieldReplacementList: { type: array, in: body, default: [], description: "[{customFieldId, moveTo}] for version custom fields" }
+
+    # =========================================================================
+    # Fields, statuses and other lists
+    # =========================================================================
+
+    list_fields:
+      method: GET
+      path: /rest/api/3/field
+      access: read
+      description: >
+        All system and custom fields. Returns a list of {id
+        (customfield_10016), name, custom, searchable, type, items (element
+        type of an array), customType, jql (names the field has in JQL)}. Use
+        it to find the id of a custom field by its name.
+      response:
+        transform: >
+          map({id, name, custom, searchable, type: .schema.type, items: .schema.items,
+               customType: .schema.custom, jql: .clauseNames}
+              | with_entries(select(.value != null)))
+
+    list_statuses:
+      method: GET
+      path: /rest/api/3/status
+      access: read
+      description: "All statuses used in active workflows: a list of {id, name, untranslatedName, description, statusCategory {id, key: new, indeterminate or done, name}, scope (project of a team-managed status)}. Names can occur several times with different ids. For one project use get_project_statuses."
+
+    list_issue_types:
+      method: GET
+      path: /rest/api/3/issuetype
+      access: read
+      description: "All issue types of the site the account can see: a list of {id, name, untranslatedName, description, subtask, hierarchyLevel, scope (project of a team-managed type)}. For creating an issue use list_create_issue_types."
+
+    list_priorities:
+      method: GET
+      path: /rest/api/3/priority/search
+      access: read
+      pagination: *pg_offset
+      description: "Priorities, highest first: {values: [{id, name, description, statusColor, isDefault}], total, isLast}."
+      params:
+        priorityName: { type: string, in: query, description: "Only priorities with this text in the name" }
+        projectId: { type: array, in: query, description: "Only priorities available in these projects (numeric ids)" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    list_resolutions:
+      method: GET
+      path: /rest/api/3/resolution/search
+      access: read
+      pagination: *pg_offset
+      description: "Resolutions for closed issues: {values: [{id, name, description, isDefault}], total, isLast}."
+      params:
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    list_labels:
+      method: GET
+      path: /rest/api/3/label
+      access: read
+      pagination: *pg_offset
+      description: "Labels in use on the site: {values: [\"label\", ...], total, isLast}. query filters by the beginning of the label."
+      params:
+        query: { type: string, in: query, description: "Beginning of the label, case-insensitive" }
+        startAt: *p_start_at
+        maxResults: { type: integer, in: query, description: "Labels per page (default and maximum 1000)" }
+
+    # =========================================================================
+    # JQL help and saved filters
+    # =========================================================================
+
+    suggest_jql_values:
+      method: GET
+      path: /rest/api/3/jql/autocompletedata/suggestions
+      access: read
+      description: "Values a field can have in JQL, for example the statuses or sprints: {results: [{value (use this in JQL), displayName (HTML)}]}. fieldValue filters by the beginning."
+      params:
+        fieldName: { type: string, in: query, required: true, description: "Field name in JQL, e.g. status, sprint, reporter" }
+        fieldValue: { type: string, in: query, description: "Beginning of the value" }
+
+    parse_jql:
+      method: POST
+      path: /rest/api/3/jql/parse
+      access: read
+      retry_unsafe: true
+      description: "Check JQL queries without running them. Returns {queries: [{query, structure, errors: [...], warnings}]}; a query without errors is valid."
+      params:
+        queries: { type: array, in: body, required: true, description: "JQL queries to check" }
+        validation: { type: string, in: query, default: strict, description: "strict (default), warn or none" }
+
+    list_filters:
+      method: GET
+      path: /rest/api/3/filter/search
+      access: read
+      pagination: *pg_offset
+      description: "Saved filters the account can see: {values: [{id, name, jql, description, owner, favourite, sharePermissions}], startAt, maxResults, total, isLast}. expand is preset to bring JQL, description and owner."
+      params:
+        filterName: { type: string, in: query, description: "Words in the name" }
+        accountId: { type: string, in: query, description: "Only filters of this owner" }
+        projectId: { type: integer, in: query, description: "Only filters shared with this project (numeric id)" }
+        orderBy: { type: string, in: query, description: "name (default), id, favourite_count, is_favourite, is_shared; -name reverses" }
+        expand: { type: string, in: query, default: "description,owner,jql,favourite", description: "Comma-separated: description, owner, jql, favourite, favouritedCount, sharePermissions, viewUrl, searchUrl" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_filter:
+      method: GET
+      path: /rest/api/3/filter/{id}
+      access: read
+      description: "One saved filter: {id, name, description, jql, owner, viewUrl, favourite, sharePermissions, editPermissions}. Run it with search_issues and its jql, or with jql filter = <id>."
+      params:
+        id: { type: integer, in: path, required: true, description: "Filter id" }
+
+    create_filter:
+      method: POST
+      path: /rest/api/3/filter
+      access: write
+      description: "Save a JQL query as a filter owned by the account of the token. Without sharePermissions the default of the account applies (usually private). Returns the filter with its id."
+      params:
+        name: { type: string, in: body, required: true, description: "Name, unique per owner" }
+        jql: { type: string, in: body, required: true, description: "JQL query" }
+        description: { type: string, in: body, description: "Description" }
+        favourite: { type: boolean, in: body, description: "true = mark as favourite" }
+        sharePermissions: { type: array, in: body, description: "[{type: project, project: {id: \"10000\"}}] or [{type: authenticated}]" }
+
+    update_filter:
+      method: PUT
+      path: /rest/api/3/filter/{id}
+      access: write
+      description: "Change a filter the account owns. name is required, also when it stays the same; send jql and description too, to keep them clear. Returns the filter."
+      params:
+        id: { type: integer, in: path, required: true, description: "Filter id" }
+        name: { type: string, in: body, required: true, description: "Name" }
+        jql: { type: string, in: body, description: "JQL query" }
+        description: { type: string, in: body, description: "Description" }
+        favourite: { type: boolean, in: body, description: "true = favourite" }
+        sharePermissions: { type: array, in: body, description: "Replaces the shares, see create_filter" }
+
+    delete_filter:
+      method: DELETE
+      path: /rest/api/3/filter/{id}
+      access: dangerous
+      description: "Delete a saved filter for good. A board that is based on it stops working. Returns nothing."
+      params:
+        id: { type: integer, in: path, required: true, description: "Filter id" }
+
+    # =========================================================================
+    # Users, permissions, server
+    # =========================================================================
+
+    get_myself:
+      method: GET
+      path: /rest/api/3/myself
+      access: read
+      description: "The account of the API token: {accountId, displayName, emailAddress, active, timeZone, locale, accountType}. Times in JQL are read in its time zone, names come in its language."
+
+    search_users:
+      method: GET
+      path: /rest/api/3/user/search
+      access: read
+      pagination: *pg_offset
+      description: "Find users by name or e-mail address. Returns a list of {accountId, displayName, emailAddress (if visible), active, accountType (atlassian = person, app = bot, customer)}. Use the accountId everywhere else."
+      params:
+        query: { type: string, in: query, required: true, description: "Beginning of name or e-mail address" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    search_assignable_users:
+      method: GET
+      path: /rest/api/3/user/assignable/search
+      access: read
+      pagination: *pg_offset
+      description: "Users an issue can be assigned to. Give project (for a new issue) or issueKey. Returns a list of {accountId, displayName, emailAddress, active}."
+      params:
+        query: { type: string, in: query, description: "Beginning of name or e-mail address" }
+        project: { type: string, in: query, description: "Project key or id; this or issueKey is required" }
+        issueKey: { type: string, in: query, description: "Issue key; this or project is required" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_user:
+      method: GET
+      path: /rest/api/3/user
+      access: read
+      description: "One user: {accountId, displayName, emailAddress, active, timeZone, accountType}. expand=groups,applicationRoles adds the groups."
+      params:
+        accountId: { type: string, in: query, required: true, description: "Account id" }
+        expand: { type: string, in: query, description: "groups, applicationRoles" }
+
+    get_my_permissions:
+      method: GET
+      path: /rest/api/3/mypermissions
+      access: read
+      description: >
+        Check what the account of the token may do, on the site or in a
+        project or issue. Returns {permissions: {<KEY>: {name, type,
+        havePermission}}}. Common keys: BROWSE_PROJECTS, CREATE_ISSUES,
+        EDIT_ISSUES, TRANSITION_ISSUES, ASSIGN_ISSUES, DELETE_ISSUES,
+        ADD_COMMENTS, WORK_ON_ISSUES, MANAGE_SPRINTS_PERMISSION,
+        ADMINISTER_PROJECTS, ADMINISTER.
+      params:
+        permissions: { type: string, in: query, required: true, description: "Comma-separated permission keys" }
+        projectKey: { type: string, in: query, description: "Check in this project" }
+        issueKey: { type: string, in: query, description: "Check on this issue" }
+
+    get_server_info:
+      method: GET
+      path: /rest/api/3/serverInfo
+      access: read
+      description: "About the site: {baseUrl (for links to issues: <baseUrl>/browse/<KEY>), deploymentType (Cloud), version, serverTime, serverTitle}."
+
+    # =========================================================================
+    # Boards, backlog and sprints (Jira Software)
+    # =========================================================================
+
+    list_boards:
+      method: GET
+      path: /rest/agile/1.0/board
+      access: read
+      pagination: *pg_offset
+      description: "Boards the account can see: {values: [{id, name, type (scrum, kanban, simple = team-managed), location {projectKey, projectName}}], startAt, maxResults, total, isLast}."
+      params:
+        projectKeyOrId: { type: string, in: query, description: "Only boards of this project" }
+        name: { type: string, in: query, description: "Text in the name" }
+        type: { type: string, in: query, description: "scrum, kanban, simple; comma-separated" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_board:
+      method: GET
+      path: /rest/agile/1.0/board/{boardId}
+      access: read
+      description: "One board: {id, name, type, location {projectId, projectKey, projectName}}."
+      params:
+        boardId: *p_board
+
+    get_board_configuration:
+      method: GET
+      path: /rest/agile/1.0/board/{boardId}/configuration
+      access: read
+      description: "Columns with their status ids, filter, estimation field and rank field of a board: {columnConfig {columns: [{name, statuses: [{id}], min, max}]}, filter {id}, estimation {field {fieldId, displayName}}, ranking}. estimation.field.fieldId is the id of the story points field."
+      params:
+        boardId: *p_board
+
+    list_board_issues:
+      method: GET
+      path: /rest/software/1.0/board/{boardId}/issue
+      access: read
+      pagination: *pg_token
+      description: "All issues of a board in rank order, backlog included: {issues: [{id, key, fields}], nextPageToken, isLast}. Filter with jql; fields picks the fields."
+      params:
+        boardId: *p_board
+        jql: *p_jql_filter
+        fields: *p_list_fields
+        nextPageToken: *p_next_page_token
+        maxResults: *p_max_results
+
+    list_backlog_issues:
+      method: GET
+      path: /rest/software/1.0/board/{boardId}/backlog
+      access: read
+      pagination: *pg_token
+      description: "Issues in the backlog of a board in rank order: {issues: [{id, key, fields}], nextPageToken, isLast}. The backlog holds the unfinished issues outside the active sprint; issues of planned sprints count to it."
+      params:
+        boardId: *p_board
+        jql: *p_jql_filter
+        fields: *p_list_fields
+        nextPageToken: *p_next_page_token
+        maxResults: *p_max_results
+
+    list_board_sprints:
+      method: GET
+      path: /rest/agile/1.0/board/{boardId}/sprint
+      access: read
+      pagination: *pg_offset
+      description: "Sprints of a board, oldest first: {values: [{id, name, state (future, active, closed), startDate, endDate, completeDate, goal, originBoardId}], startAt, maxResults, isLast}. A kanban or team-managed board without sprints answers 400."
+      params:
+        boardId: *p_board
+        state: { type: string, in: query, description: "Comma-separated: future, active, closed" }
+        startAt: *p_start_at
+        maxResults: *p_max_results
+
+    get_sprint:
+      method: GET
+      path: /rest/agile/1.0/sprint/{sprintId}
+      access: read
+      description: "One sprint: {id, name, state, startDate, endDate, completeDate, goal, originBoardId}."
+      params:
+        sprintId: *p_sprint
+
+    list_sprint_issues:
+      method: GET
+      path: /rest/software/1.0/sprint/{sprintId}/issue
+      access: read
+      pagination: *pg_token
+      description: "Issues of a sprint in rank order: {issues: [{id, key, fields}], nextPageToken, isLast}. Issues moved into the sprint seconds ago may still be missing."
+      params:
+        sprintId: *p_sprint
+        jql: *p_jql_filter
+        fields: *p_list_fields
+        nextPageToken: *p_next_page_token
+        maxResults: *p_max_results
+
+    create_sprint:
+      method: POST
+      path: /rest/agile/1.0/sprint
+      access: write
+      description: "Create a planned sprint (state future) on a board. Dates are ISO 8601 with milliseconds (2026-12-27T10:00:00.000Z). Returns the sprint with its id. Start it with update_sprint state=active."
+      params:
+        name: { type: string, in: body, required: true, description: "Name, up to 30 characters" }
+        originBoardId: { type: integer, in: body, required: true, description: "Board id" }
+        startDate: { type: string, in: body, description: "Planned start" }
+        endDate: { type: string, in: body, description: "Planned end" }
+        goal: { type: string, in: body, description: "Sprint goal" }
+
+    update_sprint:
+      method: POST
+      path: /rest/agile/1.0/sprint/{sprintId}
+      access: write
+      description: >
+        Change, start or complete a sprint; fields left out stay as they are.
+        state=active starts it and needs startDate and endDate (given now or
+        set before); state=closed completes it, unfinished issues go back to
+        the backlog. A closed sprint cannot be reopened (400). Returns the sprint.
+      params:
+        sprintId: *p_sprint
+        name: { type: string, in: body, description: "Name" }
+        state: { type: string, in: body, description: "active (start) or closed (complete)" }
+        startDate: { type: string, in: body, description: "ISO 8601, e.g. 2026-12-27T10:00:00.000Z" }
+        endDate: { type: string, in: body, description: "ISO 8601" }
+        goal: { type: string, in: body, description: "Sprint goal" }
+
+    delete_sprint:
+      method: DELETE
+      path: /rest/agile/1.0/sprint/{sprintId}
+      access: dangerous
+      description: "Delete a sprint for good; its open issues go to the backlog. Returns nothing."
+      params:
+        sprintId: *p_sprint
+
+    move_issues_to_sprint:
+      method: POST
+      path: /rest/agile/1.0/sprint/{sprintId}/issue
+      access: write
+      description: "Move up to 50 issues into a planned or active sprint, optionally before or after another issue. Returns nothing."
+      params:
+        sprintId: *p_sprint
+        issues: *p_issue_keys
+        rankBeforeIssue: { type: string, in: body, description: "Place them before this issue" }
+        rankAfterIssue: { type: string, in: body, description: "Place them after this issue" }
+
+    move_issues_to_backlog:
+      method: POST
+      path: /rest/agile/1.0/backlog/issue
+      access: write
+      description: "Take up to 50 issues out of their planned or active sprint and put them into the backlog. Returns nothing."
+      params:
+        issues: *p_issue_keys
+
+    rank_issues:
+      method: PUT
+      path: /rest/agile/1.0/issue/rank
+      access: write
+      description: "Change the order of up to 50 issues on boards and in the backlog: place them before or after another issue (exactly one of rankBeforeIssue and rankAfterIssue). Returns nothing, or entries [{issueId, status, errors}] if single issues failed."
+      params:
+        issues: *p_issue_keys
+        rankBeforeIssue: { type: string, in: body, description: "Place them before this issue" }
+        rankAfterIssue: { type: string, in: body, description: "Place them after this issue" }
+
+  composites:
+
+    move_issue_to_status:
+      access: write
+      description: >
+        Bring an issue into a status without knowing the transition id. status
+        is the id or name of the target status, or a category: new,
+        indeterminate, done. Looks up the transitions available now and
+        performs the one that leads there, optionally with a resolution, and
+        adds a comment afterwards. Does nothing if the issue already has the
+        status. Fails, and names the possible targets, when no transition or
+        more than one matches; the workflow may need several steps. Returns
+        {key, changed, from, to, commentId}.
+      params:
+        issueIdOrKey: { type: string, required: true, description: "Issue key or id" }
+        status: { type: string, required: true, description: "Target status: id, name (case-insensitive) or category new, indeterminate, done" }
+        resolution: { type: string, description: "Resolution name, if the transition screen asks for one" }
+        comment: { type: string, description: "Comment in wiki markup, added after the change" }
+      depends_on: [get_issue, list_transitions, transition_issue, add_comment]
+      code: |
+        const want = String(params.status).trim().toLowerCase();
+        const matches = (s) =>
+          String(s.id) === want ||
+          String(s.name || "").toLowerCase() === want ||
+          String((s.statusCategory || {}).key || "").toLowerCase() === want;
+        const issue = await api.get_issue({ issueIdOrKey: params.issueIdOrKey, fields: "status" });
+        const from = issue.fields.status;
+        const result = { key: issue.key, changed: false, from: from.name, to: from.name };
+        if (!matches(from)) {
+          const list = (await api.list_transitions({ issueIdOrKey: params.issueIdOrKey })).transitions || [];
+          const hits = list.filter((t) => matches(t.to));
+          const targets = {};
+          for (const t of hits) targets[t.to.id] = true;
+          if (hits.length === 0 || Object.keys(targets).length > 1) {
+            const options = list.map((t) => t.to.name + " (status " + t.to.id + ", " + t.to.statusCategory.key + ", transition " + t.id + ")").join("; ");
+            throw new Error((hits.length === 0 ? "No transition leads to '" : "Several statuses match '") + params.status + "' from '" + from.name + "'. Possible: " + (options || "none"));
+          }
+          const call = { issueIdOrKey: params.issueIdOrKey, transition: { id: hits[0].id } };
+          if (params.resolution) call.fields = { resolution: { name: params.resolution } };
+          await api.transition_issue(call);
+          result.changed = true;
+          result.to = hits[0].to.name;
+        }
+        if (params.comment) {
+          const c = await api.add_comment({ issueIdOrKey: params.issueIdOrKey, body: params.comment });
+          result.commentId = c.id;
+        }
+        return result;
+
+  coverage:
+    endpoints: 90
+    total_endpoints: 737
+    percentage: 12
+    focus: "Jira issues: issues (JQL search, create, edit, transitions, changelog), comments (wiki markup, mentions), sprints (boards, backlog, ranking), projects (components, versions, statuses), worklogs (time tracking), attachments (upload, download), issue links (web links, watchers), filters (saved JQL), users (accounts, permissions)."
+    missing: "OAuth 2.0 (3LO). Bulk edit, move, transition and delete of issues (asynchronous), issue archiving, votes, notifications, issue and comment properties, project roles and members, project categories, archiving of projects, dashboards, groups, epics as board objects, quick filters, board creation, and administration: workflows, screens, custom fields, issue type, permission and notification schemes, webhooks, audit log. Jira Service Management (requests, queues, SLAs) and Assets have APIs of their own. Adding other users as watchers and voting need a bare JSON value as request body, which DADL cannot express."
+    last_reviewed: "2026-12-27"
+
+  setup:
+    credential_steps:
+      - "Choose the Atlassian account ToolMesh works as. A separate account with access only to the projects it needs is better than a personal admin account: the token can do everything the account can."
+      - "Signed in as this account, open https://id.atlassian.com/manage-profile/security/api-tokens and click Create API token (not the variant with scopes: scoped tokens do not work with the address of the site). Choose an expiry date, at most one year ahead, and copy the token."
+      - "Store the e-mail address of the account as credential jira_email (CREDENTIAL_JIRA_EMAIL) and the token as jira_api_token (CREDENTIAL_JIRA_API_TOKEN). The same values work for confluence.dadl under its own names, CREDENTIAL_CONFLUENCE_EMAIL and CREDENTIAL_CONFLUENCE_API_TOKEN."
+      - "Set url in backends.yaml to the address of your site, https://<name>.atlassian.net, without a path."
+      - "Verify with jira_health() or get_myself(). 401 means wrong e-mail address, wrong or expired token. Do not verify with a search: with a wrong token it answers an empty list instead of an error."
+    env_var: CREDENTIAL_JIRA_API_TOKEN
+    backends_yaml: |
+      - name: jira
+        transport: rest
+        dadl: jira.dadl
+        url: "https://example.atlassian.net"
+        # Optional: every ToolMesh user works with an own Atlassian account.
+        # user_credentials:
+        #   - name: jira_email
+        #     label: "Atlassian account e-mail"
+        #   - name: jira_api_token
+        #     label: "Atlassian API token"
+    docs_url: "https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/"
+    notes: >
+      Needs two credentials: the account's e-mail address
+      (CREDENTIAL_JIRA_EMAIL) and its API token
+      (CREDENTIAL_JIRA_API_TOKEN). API tokens expire after at most one
+      year; note the date and create a new one in time. Creating projects needs
+      Jira admin rights, components and versions need project admin rights;
+      without them the calls end with 401, 403 or 404. Boards and sprints need
+      Jira Software. Names of statuses, issue types and fields come in the
+      language of the account: set it to English to get English names.
+      A token with scopes is accepted only through
+      https://api.atlassian.com/ex/jira/<cloudId> as url (cloudId from
+      https://<site>/_edge/tenant_info). The paths of this file work there;
+      which scopes the tools need was not worked out.
+
+  examples:
+    - name: "My open issues"
+      description: "Open issues of the account, most recently changed first"
+      code: |
+        const res = await api.search_issues({
+          jql: "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC",
+          fields: ["summary", "status", "duedate"],
+          maxResults: 50
+        });
+        return res.issues.map((i) => ({ key: i.key, summary: i.fields.summary, status: i.fields.status.name, due: i.fields.duedate }));
+
+    - name: "Read all pages of a search"
+      description: "Follow nextPageToken until the last page"
+      code: |
+        const all = [];
+        let token;
+        do {
+          const page = await api.search_issues({ jql: "project = ABC AND updated >= -30d ORDER BY key", fields: ["summary"], maxResults: 100, ...(token ? { nextPageToken: token } : {}) });
+          all.push(...page.issues.map((i) => i.key + " " + i.fields.summary));
+          token = page.isLast ? undefined : page.nextPageToken;
+        } while (token);
+        return all;
+
+    - name: "Create an issue"
+      description: "Look up the issue type, then create a task with description and label"
+      code: |
+        const types = (await api.list_create_issue_types({ projectIdOrKey: "ABC" })).issueTypes;
+        const task = types.find((t) => t.untranslatedName === "Task") || types.find((t) => t.hierarchyLevel === 0);
+        return await api.create_issue({ fields: {
+          project: { key: "ABC" },
+          issuetype: { id: task.id },
+          summary: "Renew the certificate",
+          description: "h2. What\n* order the new certificate\n* install it\n\nSee [runbook|https://example.com/runbook].",
+          labels: ["ops"]
+        } });
+
+    - name: "Close an issue with a comment"
+      description: "Finds the matching transition itself"
+      code: |
+        return await api.move_issue_to_status({ issueIdOrKey: "ABC-123", status: "done", comment: "Installed and checked." });
+
+    - name: "Fill a sprint"
+      description: "Create a sprint on the project's scrum board, add issues and start it"
+      code: |
+        const board = (await api.list_boards({ projectKeyOrId: "ABC", type: "scrum" })).values[0];
+        const sprint = await api.create_sprint({ name: "Sprint 12", originBoardId: board.id, goal: "Release 1.2" });
+        await api.move_issues_to_sprint({ sprintId: sprint.id, issues: ["ABC-1", "ABC-2"] });
+        return await api.update_sprint({ sprintId: sprint.id, state: "active", startDate: "2027-01-04T08:00:00.000Z", endDate: "2027-01-15T16:00:00.000Z" });
